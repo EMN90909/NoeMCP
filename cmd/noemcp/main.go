@@ -18,6 +18,17 @@ func main() {
 		cfg.DefaultDomain = d
 	}
 	srv := noemcp.NewServer(cfg)
+
+	if os.Getenv("NOEMCP_AUTO_TLS") == "true" || os.Getenv("NOEMCP_AUTO_TLS") == "selfsigned" {
+		httpSrv := &http.Server{
+			Addr:      ":" + port,
+			Handler:   srv,
+			TLSConfig: srv.TLSManager().TLSConfig(),
+		}
+		log.Printf("NoeMCP TLS tunnel server listening on :%s (domain=%s)", port, cfg.DefaultDomain)
+		log.Fatal(httpSrv.ListenAndServeTLS("", ""))
+	}
+
 	log.Printf("NoeMCP tunnel server listening on :%s (domain=%s)", port, cfg.DefaultDomain)
 	log.Fatal(http.ListenAndServe(":"+port, srv))
 }

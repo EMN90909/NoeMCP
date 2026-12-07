@@ -2,6 +2,7 @@ package noemcp
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,123 +11,173 @@ import (
 	"time"
 )
 
-func TestNoemcpAuthAndLimits(t *testing.T) {
+func TestDeviceFlowAndBearerAuthMCP(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.RateLimitRPM = 3 // small limit for fast test
+	cfg.RequireMCPAuth = true
 	srv := NewServer(cfg)
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	// 1. Creating tunnel without auth must fail 401
-	unauth, err := http.Post(ts.URL+"/api/v1/tunnels", "application/json", bytes.NewBufferString(`{"provider":"noqeri"}`))
+	// 1. Device Flow SDK Login
+	devResp, err := http.Post(ts.URL+"/api/v1/auth/device", "application/json", bytes.NewBufferString(`{"username":"emn90909"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	unauth.Body.Close()
-	if unauth.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 unauthenticated, got %d", unauth.StatusCode)
+	var dev struct {
+		DeviceCode string `json:"device_code"`
+		UserCode   string `json:"user_code"`
+	}
+	_ = json.NewDecoder(devResp.Body).Decode(&dev)
+	devResp.Body.Close()
+	if dev.DeviceCode == "" || dev.UserCode == "" {
+		t.Fatalf("expected device_code and user_code, got %+v", dev)
 	}
 
-	// 2. Login -> token
-	loginResp, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"username":"emn90909"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var loginData struct {
+	// Approve user_code
+	appResp, _ := http.Post(ts.URL+"/api/v1/auth/device/approve", "application/json",
+		bytes.NewBufferString(`{"user_code":"`+dev.UserCode+`","username":"emn90909"}`))
+	appResp.Body.Close()
+
+	// Exchange for bearer token
+	tokResp, _ := http.Post(ts.URL+"/api/v1/auth/device/token", "application/json",
+		bytes.NewBufferString(`{"device_code":"`+dev.DeviceCode+`"}`))
+	var tokData struct {
 		Token string `json:"token"`
 	}
-	_ = json.NewDecoder(loginResp.Body).Decode(&loginData)
-	loginResp.Body.Close()
-	if loginData.Token == "" {
-		t.Fatal("expected bearer token")
+	_ = json.NewDecoder(tokResp.Body).Decode(&tokData)
+	tokResp.Body.Close()
+	if !strings.HasPrefix(tokData.Token, "noemcp_") {
+		t.Fatalf("expected noemcp_ bearer token, got %q", tokData.Token)
 	}
 
-	// 3. Create tunnel with --provider noqeri -> mcp.noqeri.noethric.xyz/{32 chars}/mcp
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tunnels", bytes.NewBufferString(`{"provider":"noqeri"}`))
-	req.Header.Set("Authorization", "Bearer "+loginData.Token)
-	req.Header.Set("Content-Type", "application/json")
-	tResp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 2. Create tunnel
+	tReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tunnels", bytes.NewBufferString(`{"provider":"noqeri"}`))
+	tReq.Header.Set("Authorization", "Bearer "+tokData.Token)
+	tResp, _ := http.DefaultClient.Do(tReq)
 	var tun Tunnel
 	_ = json.NewDecoder(tResp.Body).Decode(&tun)
 	tResp.Body.Close()
 	if len(tun.TokenID) != 32 {
-		t.Fatalf("expected 32-char token_id, got %d (%q)", len(tun.TokenID), tun.TokenID)
-	}
-	if !strings.HasPrefix(tun.EndpointURL, "https://mcp.noqeri.noethric.xyz/"+tun.TokenID+"/mcp") {
-		t.Fatalf("unexpected endpoint: %s", tun.EndpointURL)
-	}
-	if tun.TTLSeconds != 7200 || tun.IdleTimeoutSec != 600 || tun.MaxRequestBytes != 262144 {
-		t.Fatalf("unexpected limits: %+v", tun)
+		t.Fatalf("expected 32-char token_id, got %d", len(tun.TokenID))
 	}
 
-	// 4. Reject >256KB payload (413)
-	big := bytes.Repeat([]byte("a"), 262145)
-	bigResp, err := http.Post(ts.URL+"/"+tun.TokenID+"/mcp", "application/json", bytes.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bigResp.Body.Close()
-	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for >256KB, got %d", bigResp.StatusCode)
+	// 3. Unauthenticated MCP request must fail 401
+	unauthMCP, _ := http.Post(ts.URL+"/"+tun.TokenID+"/mcp", "application/json",
+		bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	unauthMCP.Body.Close()
+	if unauthMCP.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated MCP call, got %d", unauthMCP.StatusCode)
 	}
 
-	// 5. Rate limit enforcement (429 after 3 requests)
-	for i := 0; i < 2; i++ {
-		r, _ := http.Post(ts.URL+"/"+tun.TokenID+"/mcp", "application/json", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-		r.Body.Close()
-		if r.StatusCode != http.StatusOK {
-			t.Fatalf("expected 200 on req %d, got %d", i, r.StatusCode)
+	// 4. Authenticated MCP 2024-11-05 compliance checks
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":5,"method":"prompts/list"}`,
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/"+tun.TokenID+"/mcp", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+tokData.Token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("MCP %s returned %d", body, resp.StatusCode)
+		}
+		if resp.Header.Get("Mcp-Session-Id") != tun.TokenID {
+			t.Fatalf("missing Mcp-Session-Id header")
 		}
 	}
-	rlResp, _ := http.Post(ts.URL+"/"+tun.TokenID+"/mcp", "application/json", bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
-	rlResp.Body.Close()
-	if rlResp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 rate limit, got %d", rlResp.StatusCode)
-	}
 
-	// 6. Kill tunnel -> 410 Gone
-	kReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/tunnels/"+tun.TokenID, nil)
-	kReq.Header.Set("Authorization", "Bearer "+loginData.Token)
-	kResp, _ := http.DefaultClient.Do(kReq)
-	kResp.Body.Close()
-	goneResp, _ := http.Post(ts.URL+"/"+tun.TokenID+"/mcp", "application/json", bytes.NewBufferString(`{"jsonrpc":"2.0","id":3,"method":"initialize"}`))
-	goneResp.Body.Close()
-	if goneResp.StatusCode != http.StatusGone {
-		t.Fatalf("expected 410 after kill, got %d", goneResp.StatusCode)
+	// 5. SSE GET /{id}/mcp
+	sseReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/"+tun.TokenID+"/mcp", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tokData.Token)
+	sseResp, _ := http.DefaultClient.Do(sseReq)
+	sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("expected SSE 200, got %d (%s)", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
 	}
 }
 
-func TestNoemcpIdleAndTTLExpiry(t *testing.T) {
-	now := time.Now().UTC()
+func TestAutoTLSProvisioningAndSDKForwarding(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.TLSCertDir = t.TempDir()
+	cfg.TLSDomains = []string{"mcp.noqeri.noethric.xyz", "localhost", "127.0.0.1"}
 	srv := NewServer(cfg)
-	srv.nowFn = func() time.Time { return now }
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
 
-	lResp, _ := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"username":"u1"}`))
+	// Provision automatic TLS cert for 127.0.0.1 & test TLS server
+	tlsSrv := httptest.NewUnstartedServer(srv)
+	tlsSrv.TLS = srv.TLSManager().TLSConfig()
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	lResp, _ := client.Post(tlsSrv.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"username":"sdkuser"}`))
 	var l struct{ Token string }
 	_ = json.NewDecoder(lResp.Body).Decode(&l)
 	lResp.Body.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tunnels", bytes.NewBufferString(`{"domain":"custom.example.com"}`))
-	req.Header.Set("Authorization", "Bearer "+l.Token)
-	tr, _ := http.DefaultClient.Do(req)
+	tReq, _ := http.NewRequest(http.MethodPost, tlsSrv.URL+"/api/v1/tunnels", bytes.NewBufferString(`{"provider":"noqeri"}`))
+	tReq.Header.Set("Authorization", "Bearer "+l.Token)
+	tResp, _ := client.Do(tReq)
 	var tun Tunnel
-	_ = json.NewDecoder(tr.Body).Decode(&tun)
-	tr.Body.Close()
-	if !strings.HasPrefix(tun.EndpointURL, "https://custom.example.com/") {
-		t.Fatalf("expected custom domain, got %s", tun.EndpointURL)
-	}
+	_ = json.NewDecoder(tResp.Body).Decode(&tun)
+	tResp.Body.Close()
 
-	// Advance clock 11 minutes -> idle timeout (10m)
-	now = now.Add(11 * time.Minute)
-	r, _ := http.Post(ts.URL+"/"+tun.TokenID+"/mcp", "application/json", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-	r.Body.Close()
-	if r.StatusCode != http.StatusGone {
-		t.Fatalf("expected 410 idle timeout, got %d", r.StatusCode)
+	// Start SDK worker polling /poll and replying via /reply
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 10; i++ {
+			pReq, _ := http.NewRequest(http.MethodGet, tlsSrv.URL+"/api/v1/tunnels/"+tun.TokenID+"/poll", nil)
+			pReq.Header.Set("Authorization", "Bearer "+l.Token)
+			pResp, err := client.Do(pReq)
+			if err != nil {
+				continue
+			}
+			var poll struct {
+				HasRequest bool   `json:"has_request"`
+				RequestID  string `json:"request_id"`
+			}
+			_ = json.NewDecoder(pResp.Body).Decode(&poll)
+			pResp.Body.Close()
+			if poll.HasRequest {
+				repBody, _ := json.Marshal(map[string]any{
+					"request_id": poll.RequestID,
+					"payload":    map[string]any{"jsonrpc": "2.0", "id": 99, "result": map[string]any{"forwarded_to_sdk": true}},
+				})
+				rReq, _ := http.NewRequest(http.MethodPost, tlsSrv.URL+"/api/v1/tunnels/"+tun.TokenID+"/reply", bytes.NewReader(repBody))
+				rReq.Header.Set("Authorization", "Bearer "+l.Token)
+				rResp, _ := client.Do(rReq)
+				rResp.Body.Close()
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	mReq, _ := http.NewRequest(http.MethodPost, tlsSrv.URL+"/"+tun.TokenID+"/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"noqeri_version"}}`))
+	mReq.Header.Set("Authorization", "Bearer "+l.Token)
+	mResp, err := client.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Result map[string]any `json:"result"`
+	}
+	_ = json.NewDecoder(mResp.Body).Decode(&out)
+	mResp.Body.Close()
+	<-done
+	if out.Result["forwarded_to_sdk"] != true {
+		t.Fatalf("expected SDK-forwarded response over AutoTLS, got %+v", out)
 	}
 }

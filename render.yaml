@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: noemcp
+    runtime: docker
+    repo: https://github.com/EMN90909/NoeMCP.git
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    plan: starter
+    region: frankfurt
+    envVars:
+      - key: NOEMCP_DOMAIN
+        value: mcp.noqeri.noethric.xyz
+      - key: NOEMCP_TLS_DOMAINS
+        value: mcp.noqeri.noethric.xyz
+      - key: NOEMCP_AUTO_TLS
+        value: acme-or-selfsigned
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: NOEMCP_REQUIRE_MCP_AUTH
+        value: "true"

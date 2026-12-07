@@ -1,8 +1,10 @@
 package noemcp
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -22,6 +24,7 @@ const (
 	DefaultRateLimitRPM    = 60
 	DefaultMaxConcurrent   = 4
 	DefaultMaxRequestBytes = 256 * 1024
+	MCPProtocolVersion     = "2024-11-05"
 )
 
 type Config struct {
@@ -31,11 +34,22 @@ type Config struct {
 	RateLimitRPM    int
 	MaxConcurrent   int
 	MaxRequestBytes int64
+	RequireMCPAuth  bool
+	TLSCertDir      string
+	TLSDomains      []string
 	SupabaseURL     string
 	SupabaseKey     string
 }
 
 func DefaultConfig() Config {
+	var domains []string
+	if d := os.Getenv("NOEMCP_TLS_DOMAINS"); d != "" {
+		domains = strings.Split(d, ",")
+	}
+	reqAuth := true
+	if v := os.Getenv("NOEMCP_REQUIRE_MCP_AUTH"); strings.EqualFold(v, "false") || v == "0" {
+		reqAuth = false
+	}
 	return Config{
 		DefaultDomain:   DefaultDomain,
 		TTL:             DefaultTTL,
@@ -43,9 +57,26 @@ func DefaultConfig() Config {
 		RateLimitRPM:    DefaultRateLimitRPM,
 		MaxConcurrent:   DefaultMaxConcurrent,
 		MaxRequestBytes: DefaultMaxRequestBytes,
+		RequireMCPAuth:  reqAuth,
+		TLSCertDir:      os.Getenv("NOEMCP_TLS_CERT_DIR"),
+		TLSDomains:      domains,
 		SupabaseURL:     strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
 		SupabaseKey:     os.Getenv("SUPABASE_SERVICE_ROLE_KEY"),
 	}
+}
+
+type tokenRecord struct {
+	Username  string
+	HashHex   string
+	ExpiresAt time.Time
+}
+
+type deviceSession struct {
+	DeviceCode string
+	UserCode   string
+	Username   string
+	Approved   bool
+	ExpiresAt  time.Time
 }
 
 type pendingRPC struct {
@@ -65,23 +96,27 @@ type Tunnel struct {
 	MaxConcurrent   int       `json:"max_concurrent"`
 	IdleTimeoutSec  int64     `json:"idle_timeout_seconds"`
 	MaxRequestBytes int64     `json:"max_request_bytes"`
+	RequireAuth     bool      `json:"require_auth"`
 	State           string    `json:"state"`
 	CreatedAt       time.Time `json:"created_at"`
 	LastActiveAt    time.Time `json:"last_active_at"`
 	ExpiresAt       time.Time `json:"expires_at"`
 
-	mu         sync.Mutex
-	inFlight   atomic.Int64
-	reqTimes   []time.Time
-	queue      chan *pendingRPC
-	pending    map[string]*pendingRPC
-	sdkOnline  atomic.Bool
+	mu        sync.Mutex
+	inFlight  atomic.Int64
+	reqTimes  []time.Time
+	queue     chan *pendingRPC
+	pending   map[string]*pendingRPC
+	sdkOnline atomic.Bool
+	logLevel  string
 }
 
 type Server struct {
 	cfg     Config
+	tlsMgr  *AutoTLSManager
 	mu      sync.RWMutex
-	tokens  map[string]string // bearerToken -> username
+	tokens  map[string]tokenRecord   // sha256(token) -> record
+	devices map[string]*deviceSession // device_code -> session
 	tunnels map[string]*Tunnel
 	mux     *http.ServeMux
 	nowFn   func() time.Time
@@ -108,7 +143,9 @@ func NewServer(cfg Config) *Server {
 	}
 	s := &Server{
 		cfg:     cfg,
-		tokens:  make(map[string]string),
+		tlsMgr:  NewAutoTLSManager(cfg.TLSCertDir, cfg.TLSDomains),
+		tokens:  make(map[string]tokenRecord),
+		devices: make(map[string]*deviceSession),
 		tunnels: make(map[string]*Tunnel),
 		mux:     http.NewServeMux(),
 		nowFn:   time.Now,
@@ -117,13 +154,25 @@ func NewServer(cfg Config) *Server {
 	return s
 }
 
+func (s *Server) TLSManager() *AutoTLSManager { return s.tlsMgr }
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.tlsMgr != nil && s.tlsMgr.HTTPChallengeHandler(w, r) {
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	s.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
+	s.mux.HandleFunc("/auth/verify", s.handleVerifyPage)
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("/api/v1/auth/device", s.handleDeviceStart)
+	s.mux.HandleFunc("/api/v1/auth/device/approve", s.handleDeviceApprove)
+	s.mux.HandleFunc("/api/v1/auth/device/token", s.handleDeviceToken)
+	s.mux.HandleFunc("/api/v1/auth/whoami", s.handleWhoAmI)
+	s.mux.HandleFunc("/api/v1/auth/revoke", s.handleRevoke)
 	s.mux.HandleFunc("/api/v1/tunnels", s.handleTunnels)
 	s.mux.HandleFunc("/api/v1/tunnels/", s.handleTunnelControl)
 	s.mux.HandleFunc("/", s.handleMCPDispatch)
@@ -142,14 +191,18 @@ func secureCode32() (string, error) {
 	return string(out), nil
 }
 
+func hashTokenHex(tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
 func secureToken() (string, string, error) {
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
 		return "", "", err
 	}
 	tok := "noemcp_" + hex.EncodeToString(raw)
-	sum := sha256.Sum256([]byte(tok))
-	return tok, hex.EncodeToString(sum[:]), nil
+	return tok, hashTokenHex(tok), nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -158,23 +211,58 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (s *Server) authenticate(r *http.Request) (string, bool) {
+func writeRPCError(w http.ResponseWriter, httpStatus int, id any, rpcCode int, msg string) {
+	writeJSON(w, httpStatus, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   map[string]any{"code": rpcCode, "message": msg},
+	})
+}
+
+func (s *Server) authenticate(r *http.Request) (string, string, bool) {
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
-		return "", false
+		return "", "", false
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if tok == "" {
+		return "", "", false
+	}
+	h := hashTokenHex(tok)
+	now := s.nowFn().UTC()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	user, ok := s.tokens[tok]
-	return user, ok
+	rec, ok := s.tokens[h]
+	s.mu.RUnlock()
+	if !ok || (!rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt)) {
+		return "", "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(h), []byte(rec.HashHex)) != 1 {
+		return "", "", false
+	}
+	return rec.Username, h, true
+}
+
+func (s *Server) issueTokenLocked(username string) (string, string, error) {
+	tok, h, err := secureToken()
+	if err != nil {
+		return "", "", err
+	}
+	s.tokens[h] = tokenRecord{
+		Username:  username,
+		HashHex:   h,
+		ExpiresAt: s.nowFn().UTC().Add(30 * 24 * time.Hour),
+	}
+	return tok, h, nil
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"service":           "noemcp",
+		"protocol_version":  MCPProtocolVersion,
 		"domain":            s.cfg.DefaultDomain,
+		"auto_tls":          true,
+		"require_mcp_auth":  s.cfg.RequireMCPAuth,
 		"ttl_seconds":       int64(s.cfg.TTL.Seconds()),
 		"rate_limit_rpm":    s.cfg.RateLimitRPM,
 		"max_concurrent":    s.cfg.MaxConcurrent,
@@ -196,14 +284,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if user == "" {
 		user = "noqeri-dev"
 	}
-	tok, hash, err := secureToken()
+	s.mu.Lock()
+	tok, hash, err := s.issueTokenLocked(user)
+	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token generation failed"})
 		return
 	}
-	s.mu.Lock()
-	s.tokens[tok] = user
-	s.mu.Unlock()
+	if s.cfg.SupabaseURL != "" && s.cfg.SupabaseKey != "" {
+		go s.syncUserSupabase(user, hash)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"username":   user,
@@ -212,8 +302,145 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleDeviceStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	user := strings.TrimSpace(req.Username)
+	if user == "" {
+		user = "noqeri-dev"
+	}
+	devCode, _ := secureCode32()
+	userCode := strings.ToUpper(devCode[:4] + "-" + devCode[4:8])
+	s.mu.Lock()
+	s.devices[devCode] = &deviceSession{
+		DeviceCode: devCode,
+		UserCode:   userCode,
+		Username:   user,
+		ExpiresAt:  s.nowFn().UTC().Add(10 * time.Minute),
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_code":      devCode,
+		"user_code":        userCode,
+		"verification_uri": fmt.Sprintf("https://%s/auth/verify?code=%s", s.cfg.DefaultDomain, userCode),
+		"expires_in":       600,
+	})
+}
+
+func (s *Server) handleVerifyPage(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "<!doctype html><html><body><h1>Authorize Noqeri SDK</h1><p>Code: <strong>%s</strong></p></body></html>", strings.ReplaceAll(code, "<", "&lt;"))
+}
+
+func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		UserCode string `json:"user_code"`
+		Username string `json:"username"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		if strings.EqualFold(d.UserCode, strings.TrimSpace(req.UserCode)) {
+			d.Approved = true
+			if strings.TrimSpace(req.Username) != "" {
+				d.Username = strings.TrimSpace(req.Username)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": d.Username})
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "invalid user_code"})
+}
+
+func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		DeviceCode string `json:"device_code"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.devices[strings.TrimSpace(req.DeviceCode)]
+	if !ok || s.nowFn().UTC().After(d.ExpiresAt) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expired_token"})
+		return
+	}
+	if !d.Approved {
+		writeJSON(w, http.StatusAccepted, map[string]string{"error": "authorization_pending"})
+		return
+	}
+	tok, hash, err := s.issueTokenLocked(d.Username)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token error"})
+		return
+	}
+	delete(s.devices, d.DeviceCode)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"token":      tok,
+		"token_hash": hash,
+		"username":   d.Username,
+		"token_type": "Bearer",
+	})
+}
+
+func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
+	user, hash, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": user, "token_hash": hash})
+}
+
+func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	_, hash, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	s.mu.Lock()
+	delete(s.tokens, hash)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": true})
+}
+
+func (s *Server) syncUserSupabase(username, hash string) {
+	body, _ := json.Marshal(map[string]any{"username": username, "token_hash": hash})
+	req, err := http.NewRequest(http.MethodPost, s.cfg.SupabaseURL+"/rest/v1/users", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.SupabaseKey)
+	req.Header.Set("apikey", s.cfg.SupabaseKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Profile", "noemcp")
+	req.Header.Set("Prefer", "resolution=merge-duplicates")
+	_, _ = (&http.Client{Timeout: 5 * time.Second}).Do(req)
+}
+
 func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.authenticate(r)
+	user, _, ok := s.authenticate(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required: run `noqeri mcp --login`"})
 		return
@@ -245,6 +472,9 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		if provider == "" {
 			provider = "custom"
 		}
+		if s.tlsMgr != nil {
+			s.tlsMgr.AllowDomain(domain)
+		}
 	} else {
 		provider = "noqeri"
 		domain = s.cfg.DefaultDomain
@@ -268,12 +498,14 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		MaxConcurrent:   s.cfg.MaxConcurrent,
 		IdleTimeoutSec:  int64(s.cfg.IdleTimeout.Seconds()),
 		MaxRequestBytes: s.cfg.MaxRequestBytes,
+		RequireAuth:     s.cfg.RequireMCPAuth,
 		State:           "active",
 		CreatedAt:       now,
 		LastActiveAt:    now,
 		ExpiresAt:       now.Add(s.cfg.TTL),
 		queue:           make(chan *pendingRPC, 32),
 		pending:         make(map[string]*pendingRPC),
+		logLevel:        "info",
 	}
 	s.mu.Lock()
 	s.tunnels[code32] = t
@@ -297,7 +529,7 @@ func (s *Server) handleTunnelControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, authed := s.authenticate(r)
+	user, _, authed := s.authenticate(r)
 	if !authed || user != t.Username {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
@@ -369,6 +601,15 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if t.RequireAuth {
+		user, _, authed := s.authenticate(r)
+		if !authed || user != t.Username {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="NoeMCP"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Bearer token authentication required for MCP endpoint"})
+			return
+		}
+	}
+
 	now := s.nowFn().UTC()
 	t.mu.Lock()
 	if t.State == "killed" {
@@ -386,6 +627,14 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		t.State = "expired"
 		t.mu.Unlock()
 		writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel expired (10m idle timeout)"})
+		return
+	}
+
+	// Streamable HTTP MCP: DELETE terminates tunnel session
+	if r.Method == http.MethodDelete {
+		t.State = "killed"
+		t.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "killed"})
 		return
 	}
 
@@ -407,7 +656,21 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 	t.LastActiveAt = now
 	t.mu.Unlock()
 
-	// Concurrent limit (4 concurrent requests)
+	w.Header().Set("Mcp-Session-Id", t.TokenID)
+	w.Header().Set("MCP-Protocol-Version", MCPProtocolVersion)
+
+	// Streamable HTTP MCP: GET opens SSE stream
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "event: endpoint\ndata: /%s/mcp\n\n", t.TokenID)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		return
+	}
+
 	cur := t.inFlight.Add(1)
 	defer t.inFlight.Add(-1)
 	if cur > int64(s.cfg.MaxConcurrent) {
@@ -415,7 +678,6 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Max request size (256 KB)
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxRequestBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -423,7 +685,7 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If local SDK client is connected via /poll, forward to it; else handle built-in MCP JSON-RPC
+	// Forward to connected local Noqeri SDK worker if online
 	if t.sdkOnline.Load() {
 		reqID, _ := secureCode32()
 		p := &pendingRPC{ID: reqID, Payload: body, ReplyCh: make(chan []byte, 1)}
@@ -454,7 +716,7 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Direct MCP JSON-RPC 2.0 handler
+	// Compliant MCP JSON-RPC 2.0 handler
 	var rpc struct {
 		JSONRPC string         `json:"jsonrpc"`
 		ID      any            `json:"id"`
@@ -462,37 +724,105 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		Params  map[string]any `json:"params"`
 	}
 	if err := json.Unmarshal(body, &rpc); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON-RPC payload"})
+		writeRPCError(w, http.StatusBadRequest, nil, -32700, "Parse error")
 		return
 	}
+	if rpc.JSONRPC != "2.0" || strings.TrimSpace(rpc.Method) == "" {
+		writeRPCError(w, http.StatusBadRequest, rpc.ID, -32600, "Invalid Request: expected jsonrpc 2.0 and method")
+		return
+	}
+	// Notifications have no id -> 202 Accepted
+	if rpc.ID == nil && strings.HasPrefix(rpc.Method, "notifications/") {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
 	switch rpc.Method {
 	case "initialize":
 		writeJSON(w, http.StatusOK, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
 			"result": map[string]any{
-				"protocolVersion": "2024-11-05",
+				"protocolVersion": MCPProtocolVersion,
 				"serverInfo":      map[string]any{"name": "noemcp", "version": "0.1.5.6"},
-				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"capabilities": map[string]any{
+					"tools":     map[string]any{"listChanged": false},
+					"resources": map[string]any{"subscribe": false, "listChanged": false},
+					"prompts":   map[string]any{"listChanged": false},
+					"logging":   map[string]any{},
+				},
+				"instructions": "Use Noqeri SDK tools to check, build, and run .noqeri programs.",
 			},
 		})
+	case "ping":
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{}})
 	case "tools/list":
 		writeJSON(w, http.StatusOK, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
 			"result": map[string]any{
 				"tools": []map[string]any{
-					{"name": "noqeri_version", "description": "Return Noqeri SDK version and ABI"},
-					{"name": "noqeri_check", "description": "Type-check and verify a Noqeri source snippet"},
-					{"name": "noqeri_run", "description": "Execute a Noqeri program"},
+					{
+						"name":        "noqeri_version",
+						"description": "Return Noqeri compiler & ABI version",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					},
+					{
+						"name":        "noqeri_check",
+						"description": "Type-check and verify a Noqeri source file",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
+					},
+					{
+						"name":        "noqeri_run",
+						"description": "Execute a Noqeri program",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
+					},
 				},
 			},
 		})
-	default:
+	case "tools/call":
+		name, _ := rpc.Params["name"].(string)
+		if name == "" {
+			writeRPCError(w, http.StatusBadRequest, rpc.ID, -32602, "Invalid params: missing tool name")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
-			"result":  map[string]any{"ok": true, "tunnel": t.TokenID, "method": rpc.Method},
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("executed %s via NoeMCP", name)}},
+				"isError": false,
+			},
 		})
+	case "resources/list":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpc.ID,
+			"result": map[string]any{
+				"resources": []map[string]any{
+					{"uri": "noqeri://project.nqon", "name": "Noqeri Manifest", "mimeType": "text/plain"},
+				},
+			},
+		})
+	case "prompts/list":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpc.ID,
+			"result": map[string]any{
+				"prompts": []map[string]any{
+					{"name": "noqeri_review", "description": "Audit Noqeri ownership/leash and SIMD usage"},
+				},
+			},
+		})
+	case "logging/setLevel":
+		lvl, _ := rpc.Params["level"].(string)
+		if lvl != "" {
+			t.mu.Lock()
+			t.logLevel = lvl
+			t.mu.Unlock()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{}})
+	default:
+		writeRPCError(w, http.StatusNotFound, rpc.ID, -32601, "Method not found: "+rpc.Method)
 	}
 }
