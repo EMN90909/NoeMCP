@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// NoeMCP protocol configuration descriptor authored in Noqeri
+
+record NoemcpLimits {
+    ttl_seconds: i64,
+    rate_limit_rpm: i64,
+    max_concurrent: i64,
+    idle_timeout_seconds: i64,
+    max_request_bytes: i64
+}
+
+function default_noemcp_limits(): NoemcpLimits {
+    return NoemcpLimits {
+        ttl_seconds: 7200 as i64,
+        rate_limit_rpm: 60 as i64,
+        max_concurrent: 4 as i64,
+        idle_timeout_seconds: 600 as i64,
+        max_request_bytes: 262144 as i64
+    }
+}
+
+print(default_noemcp_limits().ttl_seconds)
