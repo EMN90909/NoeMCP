@@ -246,6 +246,24 @@ func TestPlansEndpointListsPaidLimits(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(body.Plans) != 3 { t.Fatalf("unexpected plans response: status=%d plans=%d", resp.StatusCode, len(body.Plans)) }
 }
 
+func TestAuthRefreshRotatesRememberedCredential(t *testing.T) {
+	cfg := DefaultConfig(); cfg.AllowInsecureLogin = true
+	srv := NewServer(cfg); ts := httptest.NewServer(srv); defer ts.Close()
+	resp, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"username":"remembered-user"}`))
+	if err != nil { t.Fatal(err) }
+	var login struct{ Token string `json:"token"` }; _ = json.NewDecoder(resp.Body).Decode(&login); resp.Body.Close()
+	if login.Token == "" { t.Fatal("expected initial credential") }
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/refresh", nil)
+	req.Header.Set("Authorization", "Bearer "+login.Token)
+	refreshed, err := http.DefaultClient.Do(req); if err != nil { t.Fatal(err) }
+	defer refreshed.Body.Close()
+	var body struct{ Token string `json:"token"` }; _ = json.NewDecoder(refreshed.Body).Decode(&body)
+	if refreshed.StatusCode != http.StatusOK || body.Token == "" || body.Token == login.Token { t.Fatalf("expected rotated credential, status=%d", refreshed.StatusCode) }
+	oldReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/whoami", nil); oldReq.Header.Set("Authorization", "Bearer "+login.Token)
+	oldResp, _ := http.DefaultClient.Do(oldReq); oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusUnauthorized { t.Fatalf("expected old credential revoked, got %d", oldResp.StatusCode) }
+}
+
 func TestAutoTLSProvisioningAndSDKForwarding(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AllowInsecureLogin = true

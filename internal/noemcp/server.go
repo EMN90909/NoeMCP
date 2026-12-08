@@ -249,6 +249,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/auth/init", s.handleAuthInit)
 	s.mux.HandleFunc("/api/v1/auth/poll", s.handleAuthPoll)
 	s.mux.HandleFunc("/api/v1/auth/complete", s.handleAuthComplete)
+	s.mux.HandleFunc("/api/v1/auth/refresh", s.handleAuthRefresh)
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("/api/v1/auth/supabase/start", s.handleSupabaseOTPStart)
 	s.mux.HandleFunc("/api/v1/auth/supabase/verify", s.handleSupabaseOTPVerify)
@@ -368,8 +369,41 @@ func (s *Server) handleAuthPoll(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "complete", "token": tok, "token_hash": hash,
-		"email": session.User.Email, "plan": "free", "token_type": "Bearer",
+		"email": session.User.Email, "plan": s.accountForUserLocked(session.User.ID).Plan,
+		"token_type": "Bearer", "expires_in": 30 * 24 * 60 * 60,
 	})
+}
+
+// handleAuthRefresh rotates a still-valid CLI credential and extends its
+// rolling session. The CLI stores the replacement atomically, so a user does
+// not have to sign in again during normal SDK use.
+func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	username, hash, ok := s.authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credential expired or revoked; run `noqeri mcp --login`"})
+		return
+	}
+	s.mu.Lock()
+	rec, exists := s.tokens[hash]
+	if !exists {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credential expired or revoked"})
+		return
+	}
+	tok, newHash, err := s.issueTokenForUserLocked(username, rec.UserID, rec.Email)
+	if err == nil { delete(s.tokens, hash) }
+	plan := rec.Plan
+	if account := s.accountForUserLocked(username); account != nil { plan = account.Plan }
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "credential rotation failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": tok, "token_hash": newHash, "username": username, "plan": plan, "token_type": "Bearer", "expires_in": 30 * 24 * 60 * 60})
 }
 
 func (s *Server) handleAuthComplete(w http.ResponseWriter, r *http.Request) {
