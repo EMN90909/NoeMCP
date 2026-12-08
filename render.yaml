@@ -11,9 +11,9 @@ services:
     region: frankfurt
     envVars:
       - key: NOEMCP_DOMAIN
-        value: mcp.noqeri.noethric.xyz
+        value: noemcp-tunnel.onrender.com
       - key: NOEMCP_TLS_DOMAINS
-        value: mcp.noqeri.noethric.xyz
+        value: ""
       - key: NOEMCP_AUTO_TLS
         value: "false"
       - key: SUPABASE_URL

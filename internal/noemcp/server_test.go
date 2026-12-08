@@ -2,7 +2,9 @@ package noemcp
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +51,53 @@ func TestSupabaseCloudAuthValidatesRequests(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected short code to be rejected, got %d", resp.StatusCode)
+	}
+}
+
+func TestHostedAuthSessionChallengePolling(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DefaultDomain = "noemcp-tunnel.onrender.com"
+	srv := NewServer(cfg)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	verifier := "test-verifier-with-enough-entropy-1234567890"
+	digest := sha256.Sum256([]byte(verifier))
+	initBody := `{"challenge":"` + hex.EncodeToString(digest[:]) + `"}`
+	resp, err := http.Post(ts.URL+"/api/v1/auth/init", "application/json", bytes.NewBufferString(initBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session struct{ SessionID string `json:"session_id"`; LoginURL string `json:"login_url"` }
+	_ = json.NewDecoder(resp.Body).Decode(&session)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || session.SessionID == "" || !strings.Contains(session.LoginURL, "/auth/"+session.SessionID) {
+		t.Fatalf("invalid hosted auth init response: status=%d session=%+v", resp.StatusCode, session)
+	}
+
+	pending, err := http.Post(ts.URL+"/api/v1/auth/poll", "application/json", bytes.NewBufferString(`{"session_id":"`+session.SessionID+`","verifier":"`+verifier+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pendingBody map[string]any
+	_ = json.NewDecoder(pending.Body).Decode(&pendingBody)
+	pending.Body.Close()
+	if pendingBody["status"] != "pending" {
+		t.Fatalf("expected pending status, got %+v", pendingBody)
+	}
+
+	srv.mu.Lock()
+	srv.authSessions[session.SessionID].Approved = true
+	srv.authSessions[session.SessionID].User = supabaseUser{ID: "user-123", Email: "user@example.com"}
+	srv.mu.Unlock()
+	complete, err := http.Post(ts.URL+"/api/v1/auth/poll", "application/json", bytes.NewBufferString(`{"session_id":"`+session.SessionID+`","verifier":"`+verifier+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completeBody map[string]any
+	_ = json.NewDecoder(complete.Body).Decode(&completeBody)
+	complete.Body.Close()
+	if completeBody["status"] != "complete" || !strings.HasPrefix(completeBody["token"].(string), "nq_live_") {
+		t.Fatalf("expected completed nq_live token, got %+v", completeBody)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,6 +86,14 @@ type deviceSession struct {
 	ExpiresAt  time.Time
 }
 
+type authSession struct {
+	ID        string
+	Challenge string
+	User      supabaseUser
+	Approved  bool
+	ExpiresAt time.Time
+}
+
 type pendingRPC struct {
 	ID      string
 	Payload []byte
@@ -125,6 +134,7 @@ type Server struct {
 	mu      sync.RWMutex
 	tokens  map[string]tokenRecord   // sha256(token) -> record
 	devices map[string]*deviceSession // device_code -> session
+	authSessions map[string]*authSession // session_id -> hosted CLI auth session
 	tunnels map[string]*Tunnel
 	mux     *http.ServeMux
 	nowFn   func() time.Time
@@ -154,6 +164,7 @@ func NewServer(cfg Config) *Server {
 		tlsMgr:  NewAutoTLSManager(cfg.TLSCertDir, cfg.TLSDomains),
 		tokens:  make(map[string]tokenRecord),
 		devices: make(map[string]*deviceSession),
+		authSessions: make(map[string]*authSession),
 		tunnels: make(map[string]*Tunnel),
 		mux:     http.NewServeMux(),
 		nowFn:   time.Now,
@@ -175,6 +186,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/auth/verify", s.handleVerifyPage)
+	s.mux.HandleFunc("/auth/", s.handleHostedAuthPage)
+	s.mux.HandleFunc("/api/v1/auth/init", s.handleAuthInit)
+	s.mux.HandleFunc("/api/v1/auth/poll", s.handleAuthPoll)
+	s.mux.HandleFunc("/api/v1/auth/complete", s.handleAuthComplete)
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("/api/v1/auth/supabase/start", s.handleSupabaseOTPStart)
 	s.mux.HandleFunc("/api/v1/auth/supabase/verify", s.handleSupabaseOTPVerify)
@@ -212,8 +227,156 @@ func secureToken() (string, string, error) {
 	if _, err := rand.Read(raw); err != nil {
 		return "", "", err
 	}
-	tok := "noemcp_" + hex.EncodeToString(raw)
+	tok := "nq_live_" + hex.EncodeToString(raw)
 	return tok, hashTokenHex(tok), nil
+}
+
+var sha256HexPattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
+
+func (s *Server) handleAuthInit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct{ Challenge string `json:"challenge"` }
+	if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || !sha256HexPattern.MatchString(strings.TrimSpace(req.Challenge)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge must be a sha256 hex digest"})
+		return
+	}
+	idRaw, err := secureCode32()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session generation failed"})
+		return
+	}
+	id := "sess_" + idRaw
+	now := s.nowFn().UTC()
+	s.mu.Lock()
+	for key, session := range s.authSessions {
+		if now.After(session.ExpiresAt) {
+			delete(s.authSessions, key)
+		}
+	}
+	s.authSessions[id] = &authSession{ID: id, Challenge: strings.ToLower(req.Challenge), ExpiresAt: now.Add(5 * time.Minute)}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": id,
+		"login_url": "https://" + s.cfg.DefaultDomain + "/auth/" + id,
+		"expires_in": 300,
+	})
+}
+
+func (s *Server) handleAuthPoll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+		Verifier  string `json:"verifier"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req) != nil || len(req.SessionID) < 37 || len(req.Verifier) < 32 || len(req.Verifier) > 256 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and verifier are required"})
+		return
+	}
+	now := s.nowFn().UTC()
+	s.mu.Lock()
+	session, ok := s.authSessions[req.SessionID]
+	if !ok || now.After(session.ExpiresAt) {
+		if ok { delete(s.authSessions, req.SessionID) }
+		s.mu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "authentication session expired"})
+		return
+	}
+	digest := sha256.Sum256([]byte(req.Verifier))
+	validVerifier := subtle.ConstantTimeCompare([]byte(hex.EncodeToString(digest[:])), []byte(session.Challenge)) == 1
+	if !validVerifier {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid verifier"})
+		return
+	}
+	if !session.Approved {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{"status": "pending"})
+		return
+	}
+	tok, hash, err := s.issueTokenForUserLocked(session.User.ID, session.User.ID, session.User.Email)
+	if err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token generation failed"})
+		return
+	}
+	delete(s.authSessions, req.SessionID)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "complete", "token": tok, "token_hash": hash,
+		"email": session.User.Email, "plan": "free", "token_type": "Bearer",
+	})
+}
+
+func (s *Server) handleAuthComplete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		SessionID   string `json:"session_id"`
+		AccessToken string `json:"access_token"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req) != nil || req.SessionID == "" || req.AccessToken == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and access_token are required"})
+		return
+	}
+	user, ok := s.verifySupabaseToken(req.AccessToken)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid Supabase session"})
+		return
+	}
+	s.mu.Lock()
+	session, exists := s.authSessions[req.SessionID]
+	if !exists || s.nowFn().UTC().After(session.ExpiresAt) {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "authentication session expired"})
+		return
+	}
+	session.User = user
+	session.Approved = true
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "email": user.Email})
+}
+
+const hostedAuthHTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in to Noqeri</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800;900&family=IBM+Plex+Mono:wght@400;600&display=swap');
+:root{--paper:#f4f3ed;--white:#fcfbf7;--ink:#15191f;--muted:#5b6470;--line:#c6c8c7;--cobalt:#365984;--focus:#315b9e}
+*{box-sizing:border-box}body{margin:0;min-height:100svh;background:var(--paper);color:var(--ink);font-family:Archivo,Arial,sans-serif;display:grid;place-items:center;padding:24px}
+.shell{width:min(100%%,1040px);min-height:min(680px,calc(100svh - 48px));display:grid;grid-template-columns:1.05fr .95fr;background:var(--white);border:1px solid #d9dad6;box-shadow:12px 14px 0 #15191f;overflow:hidden}
+.brand{background:#000;color:#f7f6f1;padding:34px;display:flex;flex-direction:column;justify-content:space-between;position:relative;overflow:hidden}.brand:after{content:"";position:absolute;width:420px;height:420px;border:1px solid #4d4d4d;transform:rotate(45deg);right:-210px;bottom:-190px}.mark{font:900 28px/1 Archivo,sans-serif;letter-spacing:-.08em}.eyebrow{font:600 11px IBM Plex Mono,monospace;letter-spacing:.16em;color:#d4c1bc;margin:0 0 22px}.brand h1{font:900 clamp(48px,7vw,94px)/.88 Archivo,sans-serif;letter-spacing:-.08em;margin:0;max-width:420px}.brand p{max-width:390px;color:#bfc1c0;line-height:1.6;font-size:15px}.edition{font:600 10px IBM Plex Mono,monospace;color:#959795;letter-spacing:.08em;position:relative;z-index:1}.panel{padding:clamp(28px,5vw,68px);display:flex;flex-direction:column;justify-content:center}.kicker{font:600 11px IBM Plex Mono,monospace;color:var(--muted);letter-spacing:.13em;margin:0 0 12px}.panel h2{font:800 clamp(32px,4vw,52px)/.98 Archivo,sans-serif;letter-spacing:-.07em;margin:0 0 14px}.lead{color:var(--muted);line-height:1.55;margin:0 0 28px;max-width:390px}.providers{display:grid;gap:10px}.button{width:100%;min-height:48px;border:1px solid var(--ink);background:transparent;color:var(--ink);font:600 12px IBM Plex Mono,monospace;cursor:pointer;text-align:left;padding:0 16px;transition:transform .18s,background .18s,color .18s}.button:hover{transform:translateY(-2px);background:#000;color:#fff}.button.primary{background:#000;color:#fff;text-align:center}.button.primary:hover{background:var(--cobalt)}.divider{display:flex;align-items:center;gap:12px;color:#7d8388;font:600 10px IBM Plex Mono,monospace;margin:22px 0}.divider:before,.divider:after{content:"";height:1px;background:var(--line);flex:1}.email{display:grid;gap:9px}.email label{font:600 10px IBM Plex Mono,monospace;color:var(--muted);letter-spacing:.08em}.email input{height:48px;border:1px solid var(--line);background:var(--paper);padding:0 14px;color:var(--ink);outline:none}.email input:focus{border-color:var(--focus);box-shadow:0 0 0 3px #315b9e22}.status{min-height:24px;margin:17px 0 0;font:600 11px IBM Plex Mono,monospace;color:var(--cobalt)}.status.error{color:#a3433c}.foot{font:600 10px IBM Plex Mono,monospace;color:#8b9093;margin-top:30px}@media(max-width:760px){body{padding:0}.shell{grid-template-columns:1fr;min-height:100svh;box-shadow:none;border:0}.brand{min-height:260px;padding:25px}.brand h1{font-size:56px}.brand p{font-size:13px}.panel{padding:30px 24px}}
+</style></head><body><main class="shell"><section class="brand"><div><div class="mark">NOQERI</div><p class="eyebrow">AUTH / CLI SESSION</p><h1>Build from here.</h1><p>Sign in once in the browser. Your terminal will receive a secure credential without a localhost callback.</p></div><div class="edition">NQ / 001 — OPEN DEVELOPMENT</div></section><section class="panel"><p class="kicker">NOQERI MCP</p><h2>Continue to your terminal.</h2><p class="lead">Choose an identity provider. When you’re done, return to the terminal and it will finish automatically.</p><div class="providers"><button class="button" onclick="oauth('github')">Continue with GitHub ↗</button><button class="button" onclick="oauth('google')">Continue with Google ↗</button></div><div class="divider">OR USE EMAIL</div><form class="email" onsubmit="emailLogin(event)"><label for="email">EMAIL ADDRESS</label><input id="email" type="email" autocomplete="email" placeholder="you@example.com" required><button class="button primary" type="submit">Send sign-in link ↗</button></form><div id="status" class="status" role="status" aria-live="polite"></div><div class="foot">The browser approves the session. The terminal keeps the credential.</div></section></main>
+<script>
+const sessionId='%s';const sb=supabase.createClient('%s','%s');const statusEl=document.getElementById('status');
+function status(t,e=false){statusEl.textContent=t;statusEl.className=e?'status error':'status'}
+async function complete(){const {data}=await sb.auth.getSession();if(!data.session)return;status('Signed in. Return to your terminal.');await fetch('/api/v1/auth/complete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({session_id:sessionId,access_token:data.session.access_token})})}
+async function oauth(provider){status('Opening '+provider+'…');const {error}=await sb.auth.signInWithOAuth({provider,options:{redirectTo:location.href}});if(error)status(error.message,true)}
+async function emailLogin(e){e.preventDefault();const email=document.getElementById('email').value;status('Sending sign-in link…');const {error}=await sb.auth.signInWithOtp({email,options:{emailRedirectTo:location.href}});if(error)status(error.message,true);else status('Check your inbox, then return here.')}complete();
+</script></body></html>`
+
+func (s *Server) handleHostedAuthPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/auth/")
+	s.mu.RLock()
+	_, ok := s.authSessions[id]
+	s.mu.RUnlock()
+	if !ok || !strings.HasPrefix(id, "sess_") {
+		http.Error(w, "Authentication session not found or expired", http.StatusGone)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, hostedAuthHTML, id, s.cfg.SupabaseURL, s.cfg.SupabaseAnonKey)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
