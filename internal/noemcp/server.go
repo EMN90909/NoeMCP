@@ -176,6 +176,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/auth/verify", s.handleVerifyPage)
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("/api/v1/auth/supabase/start", s.handleSupabaseOTPStart)
+	s.mux.HandleFunc("/api/v1/auth/supabase/verify", s.handleSupabaseOTPVerify)
 	s.mux.HandleFunc("/api/v1/auth/supabase", s.handleSupabaseExchange)
 	s.mux.HandleFunc("/api/v1/auth/device", s.handleDeviceStart)
 	s.mux.HandleFunc("/api/v1/auth/device/approve", s.handleDeviceApprove)
@@ -316,6 +318,89 @@ func (s *Server) handleSupabaseExchange(w http.ResponseWriter, r *http.Request) 
 	user, ok := s.verifySupabaseToken(accessToken)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid Supabase access token"})
+		return
+	}
+	s.mu.Lock()
+	tok, hash, err := s.issueTokenForUserLocked(user.ID, user.ID, user.Email)
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token generation failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "token": tok, "token_hash": hash, "user_id": user.ID,
+		"email": user.Email, "token_type": "Bearer", "expires_in": 30 * 24 * 60 * 60,
+	})
+}
+
+func (s *Server) supabaseJSON(path string, body any) (map[string]any, int, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequest(http.MethodPost, s.cfg.SupabaseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("apikey", s.cfg.SupabaseAnonKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&out)
+	return out, resp.StatusCode, nil
+}
+
+func validEmail(email string) bool {
+	return len(email) >= 3 && len(email) <= 320 && strings.Contains(email, "@") &&
+		!strings.ContainsAny(email, "\\\"\\r\\n")
+}
+
+func (s *Server) handleSupabaseOTPStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct{ Email string `json:"email"` }
+	if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || !validEmail(strings.TrimSpace(req.Email)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid email is required"})
+		return
+	}
+	_, status, err := s.supabaseJSON("/auth/v1/otp", map[string]string{"email": strings.TrimSpace(req.Email)})
+	if err != nil || status < 200 || status >= 300 {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Supabase sign-in could not be started"})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "message": "verification code sent"})
+}
+
+func (s *Server) handleSupabaseOTPVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+		Code  string `json:"code"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || !validEmail(strings.TrimSpace(req.Email)) || len(strings.TrimSpace(req.Code)) < 4 || len(strings.TrimSpace(req.Code)) > 32 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid email and verification code are required"})
+		return
+	}
+	out, status, err := s.supabaseJSON("/auth/v1/verify", map[string]string{
+		"type": "email", "email": strings.TrimSpace(req.Email), "token": strings.TrimSpace(req.Code),
+	})
+	if err != nil || status < 200 || status >= 300 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "verification failed"})
+		return
+	}
+	accessToken, _ := out["access_token"].(string)
+	user, ok := s.verifySupabaseToken(accessToken)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Supabase verification failed"})
 		return
 	}
 	s.mu.Lock()
