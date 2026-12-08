@@ -7,7 +7,7 @@ services:
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /health
-    plan: starter
+    plan: free
     region: frankfurt
     envVars:
       - key: NOEMCP_DOMAIN
