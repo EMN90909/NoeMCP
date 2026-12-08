@@ -35,6 +35,7 @@ type Config struct {
 	MaxConcurrent   int
 	MaxRequestBytes int64
 	RequireMCPAuth  bool
+	AllowInsecureLogin bool
 	TLSCertDir      string
 	TLSDomains      []string
 	SupabaseURL     string
@@ -58,6 +59,7 @@ func DefaultConfig() Config {
 		MaxConcurrent:   DefaultMaxConcurrent,
 		MaxRequestBytes: DefaultMaxRequestBytes,
 		RequireMCPAuth:  reqAuth,
+		AllowInsecureLogin: strings.EqualFold(os.Getenv("NOEMCP_ALLOW_INSECURE_LOGIN"), "true"),
 		TLSCertDir:      os.Getenv("NOEMCP_TLS_CERT_DIR"),
 		TLSDomains:      domains,
 		SupabaseURL:     strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
@@ -109,6 +111,8 @@ type Tunnel struct {
 	pending   map[string]*pendingRPC
 	sdkOnline atomic.Bool
 	logLevel  string
+	semaphore chan struct{}
+	lastPoll atomic.Int64
 }
 
 type Server struct {
@@ -274,6 +278,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if !s.cfg.AllowInsecureLogin {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "passwordless login is disabled; use the device authorization flow"})
 		return
 	}
 	var req struct {
@@ -447,10 +455,10 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet {
 		s.mu.RLock()
-		var list []*Tunnel
+		var list []Tunnel
 		for _, t := range s.tunnels {
 			if t.Username == user {
-				list = append(list, t)
+				list = append(list, t.snapshot())
 			}
 		}
 		s.mu.RUnlock()
@@ -506,7 +514,9 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		queue:           make(chan *pendingRPC, 32),
 		pending:         make(map[string]*pendingRPC),
 		logLevel:        "info",
+		semaphore:       make(chan struct{}, s.cfg.MaxConcurrent),
 	}
+	t.lastPoll.Store(now.UnixNano())
 	s.mu.Lock()
 	s.tunnels[code32] = t
 	s.mu.Unlock()
@@ -543,15 +553,20 @@ func (s *Server) handleTunnelControl(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "killed"})
 			return
 		}
-		writeJSON(w, http.StatusOK, t)
+		writeJSON(w, http.StatusOK, t.snapshot())
 		return
 	}
 
 	switch parts[1] {
 	case "status":
-		writeJSON(w, http.StatusOK, t)
+		writeJSON(w, http.StatusOK, t.snapshot())
 	case "poll":
+		if !s.tunnelUsable(t) {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel expired or killed"})
+			return
+		}
 		t.sdkOnline.Store(true)
+		t.lastPoll.Store(s.nowFn().UTC().UnixNano())
 		select {
 		case item := <-t.queue:
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -598,6 +613,11 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown MCP tunnel"})
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodGet && r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "GET, POST, DELETE")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 
@@ -671,12 +691,17 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cur := t.inFlight.Add(1)
-	defer t.inFlight.Add(-1)
-	if cur > int64(s.cfg.MaxConcurrent) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "concurrent request limit exceeded (max 4)"})
+	select {
+	case t.semaphore <- struct{}{}:
+		defer func() { <-t.semaphore }()
+	case <-r.Context().Done():
+		return
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "concurrent request limit exceeded"})
 		return
 	}
+	t.inFlight.Add(1)
+	defer t.inFlight.Add(-1)
 
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxRequestBytes)
 	body, err := io.ReadAll(r.Body)
@@ -686,6 +711,9 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Forward to connected local Noqeri SDK worker if online
+	if t.sdkOnline.Load() && time.Since(time.Unix(0, t.lastPoll.Load())) > 30*time.Second {
+		t.sdkOnline.Store(false)
+	}
 	if t.sdkOnline.Load() {
 		reqID, _ := secureCode32()
 		p := &pendingRPC{ID: reqID, Payload: body, ReplyCh: make(chan []byte, 1)}
@@ -824,5 +852,33 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{}})
 	default:
 		writeRPCError(w, http.StatusNotFound, rpc.ID, -32601, "Method not found: "+rpc.Method)
+	}
+}
+
+func (s *Server) tunnelUsable(t *Tunnel) bool {
+	now := s.nowFn().UTC()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.State != "active" {
+		return false
+	}
+	if now.After(t.ExpiresAt) || now.Sub(t.LastActiveAt) > s.cfg.IdleTimeout {
+		t.State = "expired"
+		return false
+	}
+	t.LastActiveAt = now
+	return true
+}
+
+func (t *Tunnel) snapshot() Tunnel {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Tunnel{
+		TokenID: t.TokenID, Username: t.Username, Provider: t.Provider,
+		Domain: t.Domain, EndpointURL: t.EndpointURL, TTLSeconds: t.TTLSeconds,
+		RateLimitRPM: t.RateLimitRPM, MaxConcurrent: t.MaxConcurrent,
+		IdleTimeoutSec: t.IdleTimeoutSec, MaxRequestBytes: t.MaxRequestBytes,
+		RequireAuth: t.RequireAuth, State: t.State, CreatedAt: t.CreatedAt,
+		LastActiveAt: t.LastActiveAt, ExpiresAt: t.ExpiresAt,
 	}
 }

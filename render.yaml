@@ -15,7 +15,7 @@ services:
       - key: NOEMCP_TLS_DOMAINS
         value: mcp.noqeri.noethric.xyz
       - key: NOEMCP_AUTO_TLS
-        value: acme-or-selfsigned
+        value: "false"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
