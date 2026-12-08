@@ -20,7 +20,5 @@ services:
         value: https://ivxsznwzxsahsgwstgcn.supabase.co
       - key: SUPABASE_ANON_KEY
         value: sb_publishable_jGQh12HCnpyUu9upcLPVRw_c_qhle-W
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
       - key: NOEMCP_REQUIRE_MCP_AUTH
         value: "true"
