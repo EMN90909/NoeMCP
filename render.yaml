@@ -15,9 +15,11 @@ services:
       - key: NOEMCP_TLS_DOMAINS
         value: mcp.noqeri.noethric.xyz
       - key: NOEMCP_AUTO_TLS
-        value: acme-or-selfsigned
+        value: "false"
       - key: SUPABASE_URL
-        sync: false
+        value: https://ivxsznwzxsahsgwstgcn.supabase.co
+      - key: SUPABASE_ANON_KEY
+        value: sb_publishable_jGQh12HCnpyUu9upcLPVRw_c_qhle-W
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
       - key: NOEMCP_REQUIRE_MCP_AUTH

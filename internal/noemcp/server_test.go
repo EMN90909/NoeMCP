@@ -11,9 +11,24 @@ import (
 	"time"
 )
 
+func TestPasswordlessLoginDisabledByDefault(t *testing.T) {
+	srv := NewServer(DefaultConfig())
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"username":"attacker"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected insecure login to be disabled, got %d", resp.StatusCode)
+	}
+}
+
 func TestDeviceFlowAndBearerAuthMCP(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.RequireMCPAuth = true
+	cfg.AllowInsecureLogin = true
 	srv := NewServer(cfg)
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
@@ -105,6 +120,7 @@ func TestDeviceFlowAndBearerAuthMCP(t *testing.T) {
 
 func TestAutoTLSProvisioningAndSDKForwarding(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.AllowInsecureLogin = true
 	cfg.TLSCertDir = t.TempDir()
 	cfg.TLSDomains = []string{"mcp.noqeri.noethric.xyz", "localhost", "127.0.0.1"}
 	srv := NewServer(cfg)
