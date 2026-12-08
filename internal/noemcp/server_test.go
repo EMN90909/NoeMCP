@@ -25,6 +25,33 @@ func TestPasswordlessLoginDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestSupabaseCloudAuthValidatesRequests(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SupabaseURL = "https://supabase.invalid"
+	cfg.SupabaseAnonKey = "public-test-key"
+	srv := NewServer(cfg)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/v1/auth/supabase/start", "application/json", bytes.NewBufferString(`{"email":"not-an-email"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid email to be rejected, got %d", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/v1/auth/supabase/verify", "application/json", bytes.NewBufferString(`{"email":"user@example.com","code":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected short code to be rejected, got %d", resp.StatusCode)
+	}
+}
+
 func TestDeviceFlowAndBearerAuthMCP(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.RequireMCPAuth = true
