@@ -39,6 +39,7 @@ type Config struct {
 	TLSCertDir      string
 	TLSDomains      []string
 	SupabaseURL     string
+	SupabaseAnonKey string
 	SupabaseKey     string
 }
 
@@ -63,12 +64,15 @@ func DefaultConfig() Config {
 		TLSCertDir:      os.Getenv("NOEMCP_TLS_CERT_DIR"),
 		TLSDomains:      domains,
 		SupabaseURL:     strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
+		SupabaseAnonKey: os.Getenv("SUPABASE_ANON_KEY"),
 		SupabaseKey:     os.Getenv("SUPABASE_SERVICE_ROLE_KEY"),
 	}
 }
 
 type tokenRecord struct {
 	Username  string
+	UserID    string
+	Email     string
 	HashHex   string
 	ExpiresAt time.Time
 }
@@ -172,6 +176,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/auth/verify", s.handleVerifyPage)
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("/api/v1/auth/supabase", s.handleSupabaseExchange)
 	s.mux.HandleFunc("/api/v1/auth/device", s.handleDeviceStart)
 	s.mux.HandleFunc("/api/v1/auth/device/approve", s.handleDeviceApprove)
 	s.mux.HandleFunc("/api/v1/auth/device/token", s.handleDeviceToken)
@@ -247,16 +252,83 @@ func (s *Server) authenticate(r *http.Request) (string, string, bool) {
 }
 
 func (s *Server) issueTokenLocked(username string) (string, string, error) {
+	return s.issueTokenForUserLocked(username, "", "")
+}
+
+func (s *Server) issueTokenForUserLocked(username, userID, email string) (string, string, error) {
 	tok, h, err := secureToken()
 	if err != nil {
 		return "", "", err
 	}
 	s.tokens[h] = tokenRecord{
 		Username:  username,
+		UserID:    userID,
+		Email:     email,
 		HashHex:   h,
 		ExpiresAt: s.nowFn().UTC().Add(30 * 24 * time.Hour),
 	}
 	return tok, h, nil
+}
+
+type supabaseUser struct {
+	ID    string `json:"id"`
+	Email string `json:"email"`
+}
+
+func (s *Server) verifySupabaseToken(accessToken string) (supabaseUser, bool) {
+	if s.cfg.SupabaseURL == "" || s.cfg.SupabaseAnonKey == "" || strings.TrimSpace(accessToken) == "" {
+		return supabaseUser{}, false
+	}
+	req, err := http.NewRequest(http.MethodGet, s.cfg.SupabaseURL+"/auth/v1/user", nil)
+	if err != nil {
+		return supabaseUser{}, false
+	}
+	req.Header.Set("apikey", s.cfg.SupabaseAnonKey)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return supabaseUser{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return supabaseUser{}, false
+	}
+	var user supabaseUser
+	if json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&user) != nil || strings.TrimSpace(user.ID) == "" {
+		return supabaseUser{}, false
+	}
+	return user, true
+}
+
+func (s *Server) handleSupabaseExchange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	accessToken := ""
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		accessToken = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	} else {
+		var body struct { AccessToken string `json:"access_token"` }
+		_ = json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body)
+		accessToken = body.AccessToken
+	}
+	user, ok := s.verifySupabaseToken(accessToken)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid Supabase access token"})
+		return
+	}
+	s.mu.Lock()
+	tok, hash, err := s.issueTokenForUserLocked(user.ID, user.ID, user.Email)
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token generation failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "token": tok, "token_hash": hash, "user_id": user.ID,
+		"email": user.Email, "token_type": "Bearer", "expires_in": 30 * 24 * 60 * 60,
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
