@@ -28,6 +28,30 @@ const (
 	MCPProtocolVersion     = "2024-11-05"
 )
 
+type PlanDefinition struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	MonthlyUSD         int    `json:"monthly_usd"`
+	TTL                time.Duration `json:"-"`
+	Persistent         bool   `json:"persistent"`
+	IdleTimeout        time.Duration `json:"-"`
+	NoIdleWhileSDK     bool   `json:"no_idle_while_sdk"`
+	RateLimitRPM       int    `json:"rate_limit_rpm"`
+	MaxConcurrent      int    `json:"max_concurrent"`
+	MaxTunnels         int    `json:"max_tunnels"`
+	MaxRequestBytes    int64  `json:"max_request_bytes"`
+	ReservedSubdomains int    `json:"reserved_subdomains"`
+	CustomDomains      int    `json:"custom_domains"`
+	LogsDays           int    `json:"logs_days"`
+	BandwidthGB        int    `json:"bandwidth_gb"`
+}
+
+var planDefinitions = map[string]PlanDefinition{
+	"free": {ID: "free", Name: "Free", TTL: 2 * time.Hour, IdleTimeout: 10 * time.Minute, RateLimitRPM: 60, MaxConcurrent: 4, MaxTunnels: 1, MaxRequestBytes: 256 * 1024, LogsDays: 1},
+	"pro": {ID: "pro", Name: "Pro", MonthlyUSD: 3, TTL: 24 * time.Hour, IdleTimeout: time.Hour, NoIdleWhileSDK: true, RateLimitRPM: 300, MaxConcurrent: 20, MaxTunnels: 10, MaxRequestBytes: 2 * 1024 * 1024, ReservedSubdomains: 3, CustomDomains: 1, LogsDays: 7, BandwidthGB: 10},
+	"team": {ID: "team", Name: "Team / Scale", MonthlyUSD: 10, Persistent: true, NoIdleWhileSDK: true, RateLimitRPM: 1000, MaxConcurrent: 60, MaxTunnels: 30, MaxRequestBytes: 10 * 1024 * 1024, ReservedSubdomains: 10, CustomDomains: 5, LogsDays: 30, BandwidthGB: 50},
+}
+
 type Config struct {
 	DefaultDomain   string
 	TTL             time.Duration
@@ -42,6 +66,10 @@ type Config struct {
 	SupabaseURL     string
 	SupabaseAnonKey string
 	SupabaseKey     string
+	PaystackSecretKey string
+	PaystackPublicKey string
+	PaystackCurrency string
+	PaystackCallbackURL string
 }
 
 func DefaultConfig() Config {
@@ -67,6 +95,10 @@ func DefaultConfig() Config {
 		SupabaseURL:     strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
 		SupabaseAnonKey: os.Getenv("SUPABASE_ANON_KEY"),
 		SupabaseKey:     os.Getenv("SUPABASE_SERVICE_ROLE_KEY"),
+		PaystackSecretKey: os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackPublicKey: os.Getenv("PAYSTACK_PUBLIC_KEY"),
+		PaystackCurrency: func() string { if v := os.Getenv("PAYSTACK_CURRENCY"); v != "" { return v }; return "USD" }(),
+		PaystackCallbackURL: os.Getenv("PAYSTACK_CALLBACK_URL"),
 	}
 }
 
@@ -74,6 +106,7 @@ type tokenRecord struct {
 	Username  string
 	UserID    string
 	Email     string
+	Plan      string
 	HashHex   string
 	ExpiresAt time.Time
 }
@@ -92,6 +125,22 @@ type authSession struct {
 	User      supabaseUser
 	Approved  bool
 	ExpiresAt time.Time
+}
+
+type accountRecord struct {
+	UserID string
+	Email string
+	Plan string
+	UpdatedAt time.Time
+}
+
+type requestLog struct {
+	ID string `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	Method string `json:"method"`
+	Status int `json:"status"`
+	LatencyMS int64 `json:"latency_ms"`
+	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
 type pendingRPC struct {
@@ -116,6 +165,9 @@ type Tunnel struct {
 	CreatedAt       time.Time `json:"created_at"`
 	LastActiveAt    time.Time `json:"last_active_at"`
 	ExpiresAt       time.Time `json:"expires_at"`
+	Plan            string    `json:"plan"`
+	AutoReconnect   bool      `json:"auto_reconnect"`
+	Logs            []requestLog `json:"-"`
 
 	mu        sync.Mutex
 	inFlight  atomic.Int64
@@ -135,6 +187,7 @@ type Server struct {
 	tokens  map[string]tokenRecord   // sha256(token) -> record
 	devices map[string]*deviceSession // device_code -> session
 	authSessions map[string]*authSession // session_id -> hosted CLI auth session
+	accounts map[string]*accountRecord // user id -> plan and billing state
 	tunnels map[string]*Tunnel
 	mux     *http.ServeMux
 	nowFn   func() time.Time
@@ -165,6 +218,7 @@ func NewServer(cfg Config) *Server {
 		tokens:  make(map[string]tokenRecord),
 		devices: make(map[string]*deviceSession),
 		authSessions: make(map[string]*authSession),
+		accounts: make(map[string]*accountRecord),
 		tunnels: make(map[string]*Tunnel),
 		mux:     http.NewServeMux(),
 		nowFn:   time.Now,
@@ -187,6 +241,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/auth/verify", s.handleVerifyPage)
 	s.mux.HandleFunc("/auth/", s.handleHostedAuthPage)
+	s.mux.HandleFunc("/dash", s.handleDashboard)
+	s.mux.HandleFunc("/api/v1/plans", s.handlePlans)
+	s.mux.HandleFunc("/api/v1/account", s.handleAccount)
+	s.mux.HandleFunc("/api/v1/billing/initialize", s.handleBillingInitialize)
+	s.mux.HandleFunc("/api/v1/billing/verify", s.handleBillingVerify)
 	s.mux.HandleFunc("/api/v1/auth/init", s.handleAuthInit)
 	s.mux.HandleFunc("/api/v1/auth/poll", s.handleAuthPoll)
 	s.mux.HandleFunc("/api/v1/auth/complete", s.handleAuthComplete)
@@ -340,6 +399,7 @@ func (s *Server) handleAuthComplete(w http.ResponseWriter, r *http.Request) {
 	}
 	session.User = user
 	session.Approved = true
+	s.ensureAccountLocked(user.ID, user.Email)
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "email": user.Email})
 }
@@ -416,8 +476,53 @@ func (s *Server) authenticate(r *http.Request) (string, string, bool) {
 	return rec.Username, h, true
 }
 
+func (s *Server) authenticateAny(r *http.Request) (string, string, bool) {
+	if user, hash, ok := s.authenticate(r); ok { return user, hash, true }
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") { return "", "", false }
+	user, ok := s.verifySupabaseToken(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")))
+	if !ok { return "", "", false }
+	s.mu.Lock()
+	s.ensureAccountLocked(user.ID, user.Email)
+	s.mu.Unlock()
+	return user.ID, "", true
+}
+
 func (s *Server) issueTokenLocked(username string) (string, string, error) {
 	return s.issueTokenForUserLocked(username, "", "")
+}
+
+func (s *Server) ensureAccountLocked(userID, email string) *accountRecord {
+	key := userID
+	if key == "" { key = email }
+	if key == "" { key = "anonymous" }
+	account, ok := s.accounts[key]
+	if !ok {
+		account = &accountRecord{UserID: userID, Email: email, Plan: "free", UpdatedAt: s.nowFn().UTC()}
+		s.accounts[key] = account
+	} else {
+		if email != "" { account.Email = email }
+		if userID != "" { account.UserID = userID }
+	}
+	return account
+}
+
+func (s *Server) accountForUserLocked(username string) *accountRecord {
+	for _, account := range s.accounts {
+		if account.UserID == username || account.Email == username {
+			return account
+		}
+	}
+	return s.ensureAccountLocked(username, "")
+}
+
+func (s *Server) planForUser(username string) PlanDefinition {
+	s.mu.Lock()
+	account := s.accountForUserLocked(username)
+	plan, ok := planDefinitions[account.Plan]
+	s.mu.Unlock()
+	if !ok { return planDefinitions["free"] }
+	return plan
 }
 
 func (s *Server) issueTokenForUserLocked(username, userID, email string) (string, string, error) {
@@ -425,10 +530,13 @@ func (s *Server) issueTokenForUserLocked(username, userID, email string) (string
 	if err != nil {
 		return "", "", err
 	}
+	accountID := userID
+	if accountID == "" { accountID = username }
 	s.tokens[h] = tokenRecord{
 		Username:  username,
 		UserID:    userID,
 		Email:     email,
+		Plan:      s.ensureAccountLocked(accountID, email).Plan,
 		HashHex:   h,
 		ExpiresAt: s.nowFn().UTC().Add(30 * 24 * time.Hour),
 	}
@@ -593,6 +701,126 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"idle_timeout_sec":  int64(s.cfg.IdleTimeout.Seconds()),
 		"max_request_bytes": s.cfg.MaxRequestBytes,
 	})
+}
+
+func (s *Server) handlePlans(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet { writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}); return }
+	plans := make([]map[string]any, 0, len(planDefinitions))
+	for _, plan := range planDefinitions { plans = append(plans, planJSON(plan)) }
+	writeJSON(w, http.StatusOK, map[string]any{"plans": plans})
+}
+
+func planJSON(plan PlanDefinition) map[string]any {
+	ttl := any("persistent")
+	if !plan.Persistent { ttl = plan.TTL.Hours() }
+	idle := any("none")
+	if plan.IdleTimeout > 0 { idle = plan.IdleTimeout.Minutes() }
+	return map[string]any{"id": plan.ID, "name": plan.Name, "monthly_usd": plan.MonthlyUSD, "ttl_hours": ttl, "idle_timeout_minutes": idle, "no_idle_while_sdk": plan.NoIdleWhileSDK, "rate_limit_rpm": plan.RateLimitRPM, "max_concurrent": plan.MaxConcurrent, "max_tunnels": plan.MaxTunnels, "max_request_bytes": plan.MaxRequestBytes, "reserved_subdomains": plan.ReservedSubdomains, "custom_domains": plan.CustomDomains, "logs_days": plan.LogsDays, "bandwidth_gb": plan.BandwidthGB}
+}
+
+func (s *Server) accountFromRequest(r *http.Request) (*accountRecord, bool) {
+	user, _, ok := s.authenticateAny(r)
+	if !ok { return nil, false }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accountForUserLocked(user), true
+}
+
+func (s *Server) accountSummary(account *accountRecord) map[string]any {
+	plan, ok := planDefinitions[account.Plan]
+	if !ok { plan = planDefinitions["free"] }
+	active, custom := 0, 0
+	s.mu.RLock()
+	for _, tunnel := range s.tunnels {
+		if tunnel.Username == account.UserID && tunnel.State == "active" { active++; if tunnel.Provider == "custom" { custom++ } }
+	}
+	s.mu.RUnlock()
+	return map[string]any{
+		"email": account.Email, "user_id": account.UserID, "plan": plan.ID, "plan_name": plan.Name,
+		"usage": map[string]any{"active_tunnels": active, "custom_domains": custom, "bandwidth_gb": 0},
+		"limits": planJSON(plan),
+	}
+}
+
+func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet { writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}); return }
+	account, ok := s.accountFromRequest(r)
+	if !ok { writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "sign in required"}); return }
+	writeJSON(w, http.StatusOK, s.accountSummary(account))
+}
+
+func (s *Server) paystackRequest(method, path string, body any) (map[string]any, int, error) {
+	if s.cfg.PaystackSecretKey == "" { return nil, http.StatusServiceUnavailable, fmt.Errorf("Paystack is not configured") }
+	data, err := json.Marshal(body); if err != nil { return nil, 0, err }
+	req, err := http.NewRequest(method, "https://api.paystack.co"+path, bytes.NewReader(data)); if err != nil { return nil, 0, err }
+	req.Header.Set("Authorization", "Bearer "+s.cfg.PaystackSecretKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req); if err != nil { return nil, 0, err }
+	defer resp.Body.Close()
+	var result map[string]any
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 32768)).Decode(&result)
+	return result, resp.StatusCode, nil
+}
+
+func (s *Server) handleBillingInitialize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost { writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}); return }
+	account, ok := s.accountFromRequest(r); if !ok { writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "sign in required"}); return }
+	var req struct { Plan string `json:"plan"` }
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	plan, ok := planDefinitions[strings.ToLower(strings.TrimSpace(req.Plan))]
+	if !ok || plan.ID == "free" { writeJSON(w, http.StatusBadRequest, map[string]string{"error": "paid plan must be pro or team"}); return }
+	if s.cfg.PaystackSecretKey == "" { writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Paystack checkout is not configured yet"}); return }
+	callback := s.cfg.PaystackCallbackURL; if callback == "" { callback = "https://" + s.cfg.DefaultDomain + "/dash" }
+	result, status, err := s.paystackRequest(http.MethodPost, "/transaction/initialize", map[string]any{
+		"email": account.Email, "amount": plan.MonthlyUSD * 100, "currency": s.cfg.PaystackCurrency,
+		"channels": []string{"card"}, "callback_url": callback,
+		"metadata": map[string]any{"user_id": account.UserID, "plan": plan.ID, "product": "Noqeri MCP " + plan.Name},
+	})
+	if err != nil || status < 200 || status >= 300 || result["status"] != true { writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Paystack checkout could not be initialized"}); return }
+	data, _ := result["data"].(map[string]any)
+	writeJSON(w, http.StatusOK, map[string]any{"authorization_url": data["authorization_url"], "reference": data["reference"], "plan": plan.ID})
+}
+
+func (s *Server) handleBillingVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost { writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}); return }
+	account, ok := s.accountFromRequest(r); if !ok { writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "sign in required"}); return }
+	var req struct { Reference string `json:"reference"` }
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	if strings.TrimSpace(req.Reference) == "" { writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reference is required"}); return }
+	result, status, err := s.paystackRequest(http.MethodGet, "/transaction/verify/"+strings.TrimSpace(req.Reference), map[string]any{})
+	if err != nil || status < 200 || status >= 300 || result["status"] != true { writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Paystack verification failed"}); return }
+	data, _ := result["data"].(map[string]any)
+	if data["status"] != "success" { writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "payment is not complete"}); return }
+	metadata, _ := data["metadata"].(map[string]any); planID, _ := metadata["plan"].(string)
+	plan, ok := planDefinitions[planID]; if !ok || plan.ID == "free" { writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid paid plan"}); return }
+	s.mu.Lock(); account.Plan = plan.ID; account.UpdatedAt = s.nowFn().UTC(); s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "plan": plan.ID, "plan_name": plan.Name, "account": s.accountSummary(account)})
+}
+
+const dashboardHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Noqeri MCP / Dashboard</title><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script><style>
+@import url('https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800;900&family=IBM+Plex+Mono:wght@400;600&display=swap');
+:root{--paper:#f4f3ed;--white:#fcfbf7;--ink:#15191f;--muted:#5b6470;--line:#c6c8c7;--blue:#365984;--red:#a3433c}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:Archivo,Arial,sans-serif}.top{height:70px;border-bottom:1px solid var(--line);background:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 clamp(20px,5vw,72px)}.brand{font:900 27px/1 Archivo;letter-spacing:-.08em}.mono{font:600 10px IBM Plex Mono,monospace;letter-spacing:.1em;color:var(--muted)}.top button,.action{border:1px solid var(--ink);background:#000;color:#fff;padding:12px 17px;font:600 11px IBM Plex Mono;cursor:pointer}.wrap{max-width:1440px;margin:0 auto;padding:42px clamp(20px,5vw,72px) 80px}.intro{display:flex;align-items:end;justify-content:space-between;gap:24px;border-bottom:1px solid var(--ink);padding-bottom:30px}.intro h1{font:900 clamp(46px,7vw,100px)/.88 Archivo;margin:12px 0 0;letter-spacing:-.09em}.intro p{max-width:430px;color:var(--muted);line-height:1.6}.grid{display:grid;grid-template-columns:1.2fr .8fr;gap:18px;margin-top:28px}.card{background:var(--white);border:1px solid var(--line);padding:24px}.card h2{font:800 25px/.98 Archivo;letter-spacing:-.06em;margin:0 0 20px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);border:1px solid var(--line)}.stat{background:var(--white);padding:18px}.stat strong{display:block;font:800 29px/.95 Archivo;letter-spacing:-.06em;margin-top:9px}.endpoint{display:grid;grid-template-columns:1fr auto;gap:10px;border-top:1px solid var(--line);padding:16px 0}.endpoint code{font:500 11px/1.6 IBM Plex Mono;word-break:break-all}.pill{font:600 10px IBM Plex Mono;border:1px solid var(--line);padding:6px 8px;height:max-content}.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.plan{border:1px solid var(--line);padding:18px;background:var(--paper)}.plan.active{border:2px solid var(--ink);background:#fff}.plan h3{font:800 24px Archivo;letter-spacing:-.06em;margin:0}.price{font:800 31px Archivo;margin:15px 0}.plan ul{padding-left:17px;color:var(--muted);font:500 11px/1.8 IBM Plex Mono;min-height:145px}.plan button{width:100%}.notice{margin:16px 0;color:var(--blue);font:600 11px IBM Plex Mono}.error{color:var(--red)}#auth{max-width:600px;margin:80px auto;text-align:center}.hidden{display:none}@media(max-width:850px){.grid{grid-template-columns:1fr}.intro{display:block}.plans{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}.top{height:62px}}
+</style></head><body><header class="top"><div class="brand">NOQERI</div><div><span id="planLabel" class="mono">MCP / DASHBOARD</span> <button id="signout" class="hidden" onclick="signout()">SIGN OUT</button></div></header><main id="auth" class="card"><p class="mono">MCP / ACCOUNT</p><h2>Sign in to manage your tunnels.</h2><p class="notice">Use Email, GitHub, or Google. Your endpoint limits and billing stay attached to this account.</p><button class="action" onclick="oauth('github')">Continue with GitHub ↗</button> <button class="action" onclick="oauth('google')">Continue with Google ↗</button><p><input id="email" type="email" placeholder="you@example.com" style="padding:12px;border:1px solid #c6c8c7;background:#f4f3ed"><button class="action" onclick="emailLogin()">Email link ↗</button></p><div id="authStatus" class="notice"></div></main><main id="dash" class="wrap hidden"><section class="intro"><div><p class="mono">MCP / CONTROL PLANE</p><h1>Keep building.</h1></div><p>Usage, limits, hosted endpoints, and billing for the Noqeri MCP relay.</p></section><section class="grid"><div><div class="card"><h2>Usage & limits</h2><div class="stats"><div class="stat"><span class="mono">ACTIVE TUNNELS</span><strong id="tunnels">—</strong></div><div class="stat"><span class="mono">REQUESTS / MIN</span><strong id="rpm">—</strong></div><div class="stat"><span class="mono">BANDWIDTH</span><strong id="bandwidth">—</strong></div></div><p id="limits" class="notice"></p></div><div class="card" style="margin-top:18px"><h2>MCP endpoints</h2><button class="action" onclick="createEndpoint()">Create endpoint +</button><div id="endpoints" style="margin-top:18px"></div></div></div><div><div class="card"><h2>Plan & checkout</h2><p class="notice">Card payments are processed securely by Paystack.</p><div id="plans" class="plans"></div><div id="billing" class="notice"></div></div></div></section></main><script>
+const sb=supabase.createClient('__SUPABASE_URL__','__SUPABASE_ANON_KEY__');let session=null,account=null;
+const $=id=>document.getElementById(id);function msg(t,e=false){$('authStatus').textContent=t;$('authStatus').className=e?'notice error':'notice'}
+async function oauth(provider){msg('Opening '+provider+'…');const {error}=await sb.auth.signInWithOAuth({provider,options:{redirectTo:location.href}});if(error)msg(error.message,true)}
+async function emailLogin(){const email=$('email').value;msg('Sending link…');const {error}=await sb.auth.signInWithOtp({email,options:{emailRedirectTo:location.href}});msg(error?error.message:'Check your inbox, then return here.',!!error)}
+async function api(path,options={}){options.headers=Object.assign({'content-type':'application/json','authorization':'Bearer '+session.access_token},options.headers||{});return fetch(path,options)}
+async function load(){const got=await sb.auth.getSession();session=got.data.session;if(!session){$('auth').classList.remove('hidden');return}const res=await api('/api/v1/account');if(!res.ok){$('auth').classList.remove('hidden');msg('Could not load account.',true);return}account=await res.json();$('auth').classList.add('hidden');$('dash').classList.remove('hidden');$('signout').classList.remove('hidden');$('planLabel').textContent=account.plan_name.toUpperCase()+' PLAN';$('tunnels').textContent=account.usage.active_tunnels+' / '+account.limits.max_tunnels;$('rpm').textContent=account.limits.rate_limit_rpm;$('bandwidth').textContent=account.limits.bandwidth_gb?account.usage.bandwidth_gb+' / '+account.limits.bandwidth_gb+' GB':'tracked';$('limits').textContent='TTL: '+account.limits.ttl_hours+' · idle: '+account.limits.idle_timeout_minutes+' · '+Math.round(account.limits.max_request_bytes/1024)+' KB max request · '+account.limits.max_concurrent+' concurrent';await Promise.all([loadTunnels(),loadPlans()]);if(new URLSearchParams(location.search).get('reference'))verify(new URLSearchParams(location.search).get('reference'))}
+async function loadTunnels(){const res=await api('/api/v1/tunnels');if(!res.ok)return;const data=await res.json();$('endpoints').innerHTML=(data.tunnels||[]).map(t=>'<div class="endpoint"><code>'+t.endpoint_url+'</code><span class="pill">'+t.state+'</span></div>').join('')||'<p class="mono">No endpoints yet.</p>'}
+async function loadPlans(){const res=await fetch('/api/v1/plans');const data=await res.json();$('plans').innerHTML=data.plans.filter(p=>p.id!=='free').map(p=>'<div class="plan '+(p.id===account.plan?'active':'')+'"><h3>'+p.name+'</h3><div class="price">$'+p.monthly_usd+'<small>/mo</small></div><ul><li>'+p.ttl_hours+' TTL</li><li>'+p.rate_limit_rpm+' requests/min</li><li>'+p.max_concurrent+' concurrent</li><li>'+p.max_tunnels+' tunnels</li><li>'+p.custom_domains+' custom domains</li></ul><button class="action" onclick="checkout(\''+p.id+'\')">'+(p.id===account.plan?'Current plan':'Choose plan')+'</button></div>').join('')}
+async function createEndpoint(){const res=await api('/api/v1/tunnels',{method:'POST',body:JSON.stringify({provider:'noqeri'})});if(res.ok){await load();}else{$('billing').textContent='Endpoint limit reached. Choose a paid plan.';$('billing').className='notice error'}}
+async function checkout(plan){$('billing').textContent='Opening Paystack checkout…';const res=await api('/api/v1/billing/initialize',{method:'POST',body:JSON.stringify({plan})});const data=await res.json();if(!res.ok){$('billing').textContent=data.error||'Checkout unavailable';$('billing').className='notice error';return}location.href=data.authorization_url}
+async function verify(reference){const res=await api('/api/v1/billing/verify',{method:'POST',body:JSON.stringify({reference})});const data=await res.json();$('billing').textContent=res.ok?'Payment verified. Your '+data.plan_name+' limits are active.':(data.error||'Payment verification failed');if(res.ok)location.href='/dash'}
+async function signout(){await sb.auth.signOut();location.reload()}load();
+</script></body></html>`
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet { writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}); return }
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	html := strings.ReplaceAll(dashboardHTML, "__SUPABASE_URL__", s.cfg.SupabaseURL)
+	html = strings.ReplaceAll(html, "__SUPABASE_ANON_KEY__", s.cfg.SupabaseAnonKey)
+	_, _ = w.Write([]byte(html))
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -768,11 +996,12 @@ func (s *Server) syncUserSupabase(username, hash string) {
 }
 
 func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.authenticate(r)
+	user, _, ok := s.authenticateAny(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required: run `noqeri mcp --login`"})
 		return
 	}
+	plan := s.planForUser(user)
 	if r.Method == http.MethodGet {
 		s.mu.RLock()
 		var list []Tunnel
@@ -796,12 +1025,29 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
 	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	domain := strings.TrimSpace(req.Domain)
+	s.mu.RLock()
+	activeTunnels, customDomains := 0, 0
+	for _, existing := range s.tunnels {
+		if existing.Username == user && existing.State == "active" {
+			activeTunnels++
+			if existing.Provider == "custom" { customDomains++ }
+		}
+	}
+	s.mu.RUnlock()
+	if activeTunnels >= plan.MaxTunnels {
+		writeJSON(w, http.StatusPaymentRequired, map[string]any{"error": "tunnel limit reached", "plan": plan.ID, "max_tunnels": plan.MaxTunnels})
+		return
+	}
 	if domain != "" {
 		if provider == "" {
 			provider = "custom"
 		}
 		if s.tlsMgr != nil {
 			s.tlsMgr.AllowDomain(domain)
+		}
+		if customDomains >= plan.CustomDomains {
+			writeJSON(w, http.StatusPaymentRequired, map[string]any{"error": "custom domain limit reached", "plan": plan.ID, "max_custom_domains": plan.CustomDomains})
+			return
 		}
 	} else {
 		provider = "noqeri"
@@ -814,6 +1060,8 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.nowFn().UTC()
+	expiresAt := now.Add(plan.TTL)
+	if plan.Persistent { expiresAt = time.Time{} }
 	endpoint := fmt.Sprintf("https://%s/%s/mcp", domain, code32)
 	t := &Tunnel{
 		TokenID:         code32,
@@ -821,20 +1069,22 @@ func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		Provider:        provider,
 		Domain:          domain,
 		EndpointURL:     endpoint,
-		TTLSeconds:      int64(s.cfg.TTL.Seconds()),
-		RateLimitRPM:    s.cfg.RateLimitRPM,
-		MaxConcurrent:   s.cfg.MaxConcurrent,
-		IdleTimeoutSec:  int64(s.cfg.IdleTimeout.Seconds()),
-		MaxRequestBytes: s.cfg.MaxRequestBytes,
+		TTLSeconds:      int64(plan.TTL.Seconds()),
+		RateLimitRPM:    plan.RateLimitRPM,
+		MaxConcurrent:   plan.MaxConcurrent,
+		IdleTimeoutSec:  int64(plan.IdleTimeout.Seconds()),
+		MaxRequestBytes: plan.MaxRequestBytes,
 		RequireAuth:     s.cfg.RequireMCPAuth,
+		Plan:            plan.ID,
+		AutoReconnect:   plan.NoIdleWhileSDK || plan.TTL > 2*time.Hour,
 		State:           "active",
 		CreatedAt:       now,
 		LastActiveAt:    now,
-		ExpiresAt:       now.Add(s.cfg.TTL),
+		ExpiresAt:       expiresAt,
 		queue:           make(chan *pendingRPC, 32),
 		pending:         make(map[string]*pendingRPC),
 		logLevel:        "info",
-		semaphore:       make(chan struct{}, s.cfg.MaxConcurrent),
+		semaphore:       make(chan struct{}, plan.MaxConcurrent),
 	}
 	t.lastPoll.Store(now.UnixNano())
 	s.mu.Lock()
@@ -957,16 +1207,18 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel killed"})
 		return
 	}
-	if now.After(t.ExpiresAt) {
+	if !t.ExpiresAt.IsZero() && now.After(t.ExpiresAt) {
 		t.State = "expired"
 		t.mu.Unlock()
-		writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel expired (2h TTL)"})
+		writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel TTL expired"})
 		return
 	}
-	if now.Sub(t.LastActiveAt) > s.cfg.IdleTimeout {
+	plan, planOK := planDefinitions[t.Plan]
+	sdkHoldingStream := t.AutoReconnect && t.sdkOnline.Load() && time.Since(time.Unix(0, t.lastPoll.Load())) <= 30*time.Second
+	if planOK && plan.IdleTimeout > 0 && now.Sub(t.LastActiveAt) > plan.IdleTimeout && !sdkHoldingStream {
 		t.State = "expired"
 		t.mu.Unlock()
-		writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel expired (10m idle timeout)"})
+		writeJSON(w, http.StatusGone, map[string]string{"error": "tunnel expired from idle timeout"})
 		return
 	}
 
@@ -989,7 +1241,7 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 	if len(kept) >= s.cfg.RateLimitRPM {
 		t.reqTimes = kept
 		t.mu.Unlock()
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded (60 req/min)"})
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": fmt.Sprintf("rate limit exceeded (%d req/min)", t.RateLimitRPM)})
 		return
 	}
 	t.reqTimes = append(kept, now)
@@ -1026,7 +1278,7 @@ func (s *Server) handleMCPDispatch(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxRequestBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request exceeds 256KB limit"})
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("request exceeds %d-byte limit", t.MaxRequestBytes)})
 		return
 	}
 
@@ -1182,7 +1434,9 @@ func (s *Server) tunnelUsable(t *Tunnel) bool {
 	if t.State != "active" {
 		return false
 	}
-	if now.After(t.ExpiresAt) || now.Sub(t.LastActiveAt) > s.cfg.IdleTimeout {
+	plan, ok := planDefinitions[t.Plan]
+	sdkHoldingStream := t.AutoReconnect && t.sdkOnline.Load() && time.Since(time.Unix(0, t.lastPoll.Load())) <= 30*time.Second
+	if (!t.ExpiresAt.IsZero() && now.After(t.ExpiresAt)) || (ok && plan.IdleTimeout > 0 && now.Sub(t.LastActiveAt) > plan.IdleTimeout && !sdkHoldingStream) {
 		t.State = "expired"
 		return false
 	}
@@ -1199,6 +1453,7 @@ func (t *Tunnel) snapshot() Tunnel {
 		RateLimitRPM: t.RateLimitRPM, MaxConcurrent: t.MaxConcurrent,
 		IdleTimeoutSec: t.IdleTimeoutSec, MaxRequestBytes: t.MaxRequestBytes,
 		RequireAuth: t.RequireAuth, State: t.State, CreatedAt: t.CreatedAt,
+		Plan: t.Plan, AutoReconnect: t.AutoReconnect,
 		LastActiveAt: t.LastActiveAt, ExpiresAt: t.ExpiresAt,
 	}
 }

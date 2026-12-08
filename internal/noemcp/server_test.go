@@ -194,6 +194,58 @@ func TestDeviceFlowAndBearerAuthMCP(t *testing.T) {
 	}
 }
 
+func TestPaidPlanLimitsAndPersistentTunnel(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AllowInsecureLogin = true
+	srv := NewServer(cfg)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	login, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"username":"paid-user"}`))
+	if err != nil { t.Fatal(err) }
+	var loginBody struct{ Token string `json:"token"` }
+	_ = json.NewDecoder(login.Body).Decode(&loginBody); login.Body.Close()
+	if loginBody.Token == "" { t.Fatal("expected login token") }
+
+	srv.mu.Lock()
+	srv.accounts["paid-user"].Plan = "pro"
+	srv.mu.Unlock()
+	create := func() (Tunnel, int) {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tunnels", bytes.NewBufferString(`{"provider":"noqeri"}`))
+		req.Header.Set("Authorization", "Bearer "+loginBody.Token)
+		resp, err := http.DefaultClient.Do(req); if err != nil { t.Fatal(err) }
+		defer resp.Body.Close()
+		var tunnel Tunnel; _ = json.NewDecoder(resp.Body).Decode(&tunnel)
+		return tunnel, resp.StatusCode
+	}
+	proTunnel, status := create()
+	if status != http.StatusCreated { t.Fatalf("expected pro tunnel, got %d", status) }
+	if proTunnel.Plan != "pro" || proTunnel.TTLSeconds != 24*60*60 || proTunnel.RateLimitRPM != 300 || proTunnel.MaxConcurrent != 20 || proTunnel.MaxRequestBytes != 2*1024*1024 || !proTunnel.AutoReconnect {
+		t.Fatalf("unexpected pro limits: %+v", proTunnel)
+	}
+
+	srv.mu.Lock()
+	srv.tunnels[proTunnel.TokenID].State = "killed"
+	srv.accounts["paid-user"].Plan = "team"
+	srv.mu.Unlock()
+	teamTunnel, status := create()
+	if status != http.StatusCreated { t.Fatalf("expected team tunnel, got %d", status) }
+	if teamTunnel.Plan != "team" || !teamTunnel.ExpiresAt.IsZero() || teamTunnel.RateLimitRPM != 1000 || teamTunnel.MaxConcurrent != 60 || teamTunnel.MaxRequestBytes != 10*1024*1024 || teamTunnel.IdleTimeoutSec != 0 {
+		t.Fatalf("unexpected team limits: %+v", teamTunnel)
+	}
+}
+
+func TestPlansEndpointListsPaidLimits(t *testing.T) {
+	srv := NewServer(DefaultConfig())
+	ts := httptest.NewServer(srv); defer ts.Close()
+	resp, err := http.Get(ts.URL+"/api/v1/plans")
+	if err != nil { t.Fatal(err) }
+	defer resp.Body.Close()
+	var body struct{ Plans []map[string]any `json:"plans"` }
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if resp.StatusCode != http.StatusOK || len(body.Plans) != 3 { t.Fatalf("unexpected plans response: status=%d plans=%d", resp.StatusCode, len(body.Plans)) }
+}
+
 func TestAutoTLSProvisioningAndSDKForwarding(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AllowInsecureLogin = true
