@@ -22,3 +22,8 @@ services:
         value: sb_publishable_jGQh12HCnpyUu9upcLPVRw_c_qhle-W
       - key: NOEMCP_REQUIRE_MCP_AUTH
         value: "true"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: noemcp-sessions
+          property: connectionString

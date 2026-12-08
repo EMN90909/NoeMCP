@@ -2,6 +2,7 @@ package noemcp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -70,6 +73,7 @@ type Config struct {
 	PaystackPublicKey string
 	PaystackCurrency string
 	PaystackCallbackURL string
+	RedisURL        string
 }
 
 func DefaultConfig() Config {
@@ -99,6 +103,7 @@ func DefaultConfig() Config {
 		PaystackPublicKey: os.Getenv("PAYSTACK_PUBLIC_KEY"),
 		PaystackCurrency: func() string { if v := os.Getenv("PAYSTACK_CURRENCY"); v != "" { return v }; return "USD" }(),
 		PaystackCallbackURL: os.Getenv("PAYSTACK_CALLBACK_URL"),
+		RedisURL: os.Getenv("REDIS_URL"),
 	}
 }
 
@@ -188,6 +193,7 @@ type Server struct {
 	devices map[string]*deviceSession // device_code -> session
 	authSessions map[string]*authSession // session_id -> hosted CLI auth session
 	accounts map[string]*accountRecord // user id -> plan and billing state
+	redis    *redis.Client
 	tunnels map[string]*Tunnel
 	mux     *http.ServeMux
 	nowFn   func() time.Time
@@ -222,6 +228,14 @@ func NewServer(cfg Config) *Server {
 		tunnels: make(map[string]*Tunnel),
 		mux:     http.NewServeMux(),
 		nowFn:   time.Now,
+	}
+	if strings.TrimSpace(cfg.RedisURL) != "" {
+		if opts, err := redis.ParseURL(cfg.RedisURL); err == nil {
+			opts.DialTimeout = 2 * time.Second
+			opts.ReadTimeout = 3 * time.Second
+			opts.WriteTimeout = 3 * time.Second
+			s.redis = redis.NewClient(opts)
+		}
 	}
 	s.routes()
 	return s
@@ -403,6 +417,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "credential rotation failed"})
 		return
 	}
+	s.deleteTokenRedis(hash)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": tok, "token_hash": newHash, "username": username, "plan": plan, "token_type": "Bearer", "expires_in": 30 * 24 * 60 * 60})
 }
 
@@ -501,6 +516,7 @@ func (s *Server) authenticate(r *http.Request) (string, string, bool) {
 	s.mu.RLock()
 	rec, ok := s.tokens[h]
 	s.mu.RUnlock()
+	if !ok { rec, ok = s.loadTokenRedis(h) }
 	if !ok || (!rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt)) {
 		return "", "", false
 	}
@@ -508,6 +524,29 @@ func (s *Server) authenticate(r *http.Request) (string, string, bool) {
 		return "", "", false
 	}
 	return rec.Username, h, true
+}
+
+const redisSessionPrefix = "noemcp:session:"
+
+func (s *Server) saveTokenRedis(hash string, rec tokenRecord) {
+	if s.redis == nil { return }
+	ttl := time.Until(rec.ExpiresAt)
+	if ttl <= 0 { return }
+	body, err := json.Marshal(rec); if err != nil { return }
+	_ = s.redis.Set(context.Background(), redisSessionPrefix+hash, body, ttl).Err()
+}
+
+func (s *Server) loadTokenRedis(hash string) (tokenRecord, bool) {
+	if s.redis == nil { return tokenRecord{}, false }
+	body, err := s.redis.Get(context.Background(), redisSessionPrefix+hash).Bytes()
+	if err != nil { return tokenRecord{}, false }
+	var rec tokenRecord
+	if json.Unmarshal(body, &rec) != nil { return tokenRecord{}, false }
+	return rec, true
+}
+
+func (s *Server) deleteTokenRedis(hash string) {
+	if s.redis != nil { _ = s.redis.Del(context.Background(), redisSessionPrefix+hash).Err() }
 }
 
 func (s *Server) authenticateAny(r *http.Request) (string, string, bool) {
@@ -574,6 +613,7 @@ func (s *Server) issueTokenForUserLocked(username, userID, email string) (string
 		HashHex:   h,
 		ExpiresAt: s.nowFn().UTC().Add(30 * 24 * time.Hour),
 	}
+	s.saveTokenRedis(h, s.tokens[h])
 	return tok, h, nil
 }
 
@@ -1012,6 +1052,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	delete(s.tokens, hash)
 	s.mu.Unlock()
+	s.deleteTokenRedis(hash)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": true})
 }
 
