@@ -403,6 +403,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	rec, exists := s.tokens[hash]
+	if !exists { rec, exists = s.loadTokenRedis(hash) }
 	if !exists {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "credential expired or revoked"})
