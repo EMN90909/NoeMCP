@@ -1,0 +1,65 @@
+name: Prowl Noqeri native server qualification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ci/noqeri_server/**'
+      - 'src/**'
+      - 'Dockerfile'
+      - '.github/workflows/noqeri-native-server.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ci/noqeri_server/**'
+      - 'src/**'
+      - 'Dockerfile'
+      - '.github/workflows/noqeri-native-server.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out Prowl
+        uses: actions/checkout@v4
+        with:
+          path: prowl
+      - name: Check out Noqeri SDK
+        uses: actions/checkout@v4
+        with:
+          repository: EMN90909/Noqeri
+          path: noqeri
+      - name: Configure Noqeri
+        run: cmake -S noqeri -B noqeri/build-ci -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Build native compiler, web host and Prowl bindings
+        run: >-
+          cmake --build noqeri/build-ci --config Release --parallel 2
+          --target noqeri noqeri-web noqeri_async_socket noqeri_tls_client
+          noqeri_postgrest noqeri_redis_streams noqeri-async-socket
+      - name: Run async socket qualification
+        run: ctest --test-dir noqeri/build-ci -C Release --output-on-failure -R '^noqeri-async-socket$'
+      - name: Start Noqeri-native Prowl smoke server
+        run: |
+          set -euo pipefail
+          ./noqeri/build-ci/noqeri-web serve-app prowl/ci/noqeri_server/main.noqeri 8090 > /tmp/prowl-native.log 2>&1 &
+          echo $! > /tmp/prowl-native.pid
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error http://127.0.0.1:8090/health > /tmp/prowl-health.json; then break; fi
+            sleep 1
+          done
+          test "$(python3 -c 'import json; print(json.load(open("/tmp/prowl-health.json"))["status"])')" = ok
+          curl --fail --silent --show-error -X POST -H 'content-type: application/json' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+            http://127.0.0.1:8090/mcp > /tmp/prowl-mcp.json
+          grep -F 'native-server-ready' /tmp/prowl-mcp.json
+      - name: Print native server log on failure
+        if: failure()
+        run: cat /tmp/prowl-native.log || true
+      - name: Stop native server
+        if: always()
+        run: if test -f /tmp/prowl-native.pid; then kill "$(cat /tmp/prowl-native.pid)" || true; fi
