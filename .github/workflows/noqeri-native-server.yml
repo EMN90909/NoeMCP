@@ -40,7 +40,7 @@ jobs:
         run: >-
           cmake --build noqeri/build-ci --config Release --parallel 2
           --target noqeri noqeri-web noqeri_async_socket noqeri_tls_client
-          noqeri_postgrest noqeri_redis_streams noqeri-async-socket
+          noqeri_postgrest noqeri_redis_streams noqeri-async-socket-test
       - name: Run async socket qualification
         run: ctest --test-dir noqeri/build-ci -C Release --output-on-failure -R '^noqeri-async-socket$'
       - name: Start Noqeri-native Prowl smoke server
