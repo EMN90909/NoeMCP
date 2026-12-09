@@ -1,0 +1,19 @@
+// Native Prowl replacement smoke server.
+// This is intentionally a CI qualification surface, not yet the full relay.
+
+api get "/health" {
+    json {
+        status: "ok",
+        service: "prowl-native"
+    }
+}
+
+api post "/mcp" {
+    json {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+            status: "native-server-ready"
+        }
+    }
+}
